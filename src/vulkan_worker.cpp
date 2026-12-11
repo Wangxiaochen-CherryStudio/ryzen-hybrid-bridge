@@ -120,13 +120,12 @@ static void generate(llama_context* gpu, const llama_vocab* vocab, std::vector<l
         if (i + 1 < max_output) evaluate(gpu, &next, 1, 1);
     }
 
-    const int markers = (output.find("R5F79Q") != std::string::npos) + (output.find("K8X41V") != std::string::npos);
     const double tps = last > first ? (count - 1) / (last - first) : 0;
     for (char& c : output) if (c == '\n' || c == '\r') c = ' ';
     printf("ANSWER %s\nRESULT {\"mode\":\"%s\",\"input\":%zu,\"gpu_prefill_tokens\":%zu,\"generated\":%d,"
-           "\"prefix_import_s\":%.6f,\"decode_tps\":%.6f,\"markers\":%d,\"first_id\":%d}\n",
+           "\"prefix_import_s\":%.6f,\"decode_tps\":%.6f,\"first_id\":%d}\n",
            output.c_str(), bridged ? "split" : "gpu", tokens.size(), bridged ? size_t(1) : tokens.size(),
-           count, import_s, tps, markers, first_id);
+           count, import_s, tps, first_id);
     fflush(stdout);
 }
 int main(int argc, char** argv) {
