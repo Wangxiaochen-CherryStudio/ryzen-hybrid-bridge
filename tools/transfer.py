@@ -1,8 +1,8 @@
+from contextlib import contextmanager
 import mmap
 from pathlib import Path
 import struct
 import sys
-import time
 
 import numpy as np
 
@@ -16,33 +16,59 @@ ATTENTION = tuple(range(3, LAYER_COUNT, 4))
 RECURRENT = tuple(i for i in range(LAYER_COUNT) if i not in ATTENTION)
 VALUE_ORDER = np.arange(VALUE_HEADS).reshape(16, 2).T.ravel()
 CHANNEL_ORDER = np.r_[np.arange(4096), (4096 + VALUE_ORDER[:, None] * HEAD_DIM + np.arange(HEAD_DIM)).ravel()]
+SNAPSHOT_HEADER = struct.Struct("<4I2d")
+LEGACY_SNAPSHOT_MAGIC = 0x464C4D31
+DURATION_SNAPSHOT_MAGIC = 0x464C4D32
+F16_MAX = np.finfo(np.float16).max
 
 
 def bf16_to_f32(data):
     return (data.astype(np.uint32) << 16).view(np.float32)
 
 
-def read_flm(data):
-    magic, n, positions, layers, start, prefill_finished = struct.unpack_from("<4I2d", data)
-    if magic != 0x464C4D31 or positions != n or layers != LAYER_COUNT:
+@contextmanager
+def mapped_file(path):
+    with Path(path).open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        yield data
+
+
+def bf16_to_f16(data):
+    values = bf16_to_f32(data)
+    if np.isnan(values).any():
+        raise ValueError("FastFlowLM attention cache contains NaN")
+    np.clip(values, -F16_MAX, F16_MAX, out=values)
+    return values.astype("<f2")
+
+
+def read_flm_layout(data, *, require_durations=False):
+    magic, n, positions, layers, time_a, time_b = SNAPSHOT_HEADER.unpack_from(data)
+    if magic == LEGACY_SNAPSHOT_MAGIC and require_durations:
+        raise ValueError("FastFlowLM worker must be rebuilt to export durations")
+    if magic not in (LEGACY_SNAPSHOT_MAGIC, DURATION_SNAPSHOT_MAGIC) or positions != n or layers != LAYER_COUNT:
         raise ValueError("Unexpected FastFlowLM text snapshot")
-    offset = 32
+    offset = SNAPSHOT_HEADER.size
     buffers = []
     for layer in range(layers):
-        row = []
-        for _ in range(3):
-            count, = struct.unpack_from("<Q", data, offset)
-            offset += 8
-            row.append(np.frombuffer(data, dtype="<u2", offset=offset, count=count))
-            offset += count * 2
         expected = (0, n * KV_WIDTH, n * KV_WIDTH) if layer in ATTENTION else (
             KERNEL * CHANNELS + 2 * VALUE_HEADS * HEAD_DIM**2, 0, 0)
-        if tuple(len(x) for x in row) != expected:
-            raise ValueError(f"Unexpected layout in layer {layer}")
+        row = []
+        for size in expected:
+            count, = struct.unpack_from("<Q", data, offset)
+            offset += 8
+            end = offset + count * 2
+            if count != size or end > len(data):
+                raise ValueError(f"Unexpected layout in layer {layer}")
+            row.append(slice(offset, end))
+            offset = end
         buffers.append(row)
     if offset != len(data):
         raise ValueError("Unexpected data after FastFlowLM layer buffers")
-    return n, start, prefill_finished, buffers
+    return n, time_a, time_b, buffers
+
+
+def read_flm(data):
+    n, time_a, time_b, layout = read_flm_layout(data)
+    return n, time_a, time_b, [[np.frombuffer(data[region], dtype="<u2") for region in layer] for layer in layout]
 
 
 def gpu_reference(data, n):
@@ -69,8 +95,9 @@ def gpu_reference(data, n):
             if struct.unpack_from("<iQ", data, offset) != (1 if itemsize == 2 else 0, elements * itemsize):
                 raise ValueError("Unexpected GPU row format")
             offset += 12
-            found[layer] = np.frombuffer(data, dtype=dtype, offset=offset, count=elements * count)
-            offset += elements * itemsize * count
+            end = offset + elements * itemsize * count
+            found[layer] = np.frombuffer(data[offset:end], dtype=dtype, count=elements * count)
+            offset = end
         groups.append(found)
     if offset != len(data):
         raise ValueError("Unparsed bytes in GPU state")
@@ -101,10 +128,24 @@ def diagnose(npu, reference, n):
             print("layer", layer, kind, "first/last/rope/plain", stats)
 
 
-def convert(npu_path, tokens_path, target):
-    with Path(npu_path).open("rb") as file:
-        data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-    n, start, prefill_finished, buffers = read_flm(data)
+def convert(npu_path, tokens_path, target, *, require_durations=False):
+    """Write a Vulkan checkpoint and return the token count and two timing fields.
+
+    FLM2 stores local prefill and snapshot durations. Offline FLM1 conversion
+    preserves its original timestamps for callers inspecting older snapshots.
+    """
+    with mapped_file(npu_path) as data:
+        n, time_a, time_b, layout = read_flm_layout(data, require_durations=require_durations)
+        write_checkpoint(data, layout, n, tokens_path, target)
+    return n, time_a, time_b
+
+
+def write_checkpoint(data, layout, n, tokens_path, target):
+    # Read one tensor at a time. NumPy views own a bytes slice, so a conversion
+    # error can retain the view in a traceback without locking the snapshot.
+    def words(layer, kind):
+        return np.frombuffer(data[layout[layer][kind]], dtype="<u2")
+
     tokens = np.fromfile(tokens_path, dtype="<i4")
     if len(tokens) != n:
         raise ValueError("Token count does not match FastFlowLM's prefix")
@@ -120,23 +161,22 @@ def convert(npu_path, tokens_path, target):
         for kind in (1, 2):
             for layer in ATTENTION:
                 out.write(struct.pack("<iQ", 1, KV_WIDTH * 2))
-                bf16_to_f32(buffers[layer][kind]).astype("<f2").tofile(out)
+                bf16_to_f16(words(layer, kind)).tofile(out)
         out.write(struct.pack("<5I", 1, n - 1, 0, 0, LAYER_COUNT))
         for layer in RECURRENT:
             out.write(struct.pack("<iQ", 0, KERNEL * CHANNELS * 4))
-            c = bf16_to_f32(buffers[layer][0][:KERNEL * CHANNELS]).reshape(KERNEL, CHANNELS)
+            c = bf16_to_f32(words(layer, 0)[:KERNEL * CHANNELS]).reshape(KERNEL, CHANNELS)
             c[:, CHANNEL_ORDER].T.tofile(out)
         for layer in RECURRENT:
             out.write(struct.pack("<iQ", 0, VALUE_HEADS * HEAD_DIM**2 * 4))
-            s = buffers[layer][0][KERNEL * CHANNELS:].view("<f4").reshape(VALUE_HEADS, HEAD_DIM, HEAD_DIM)
+            s = words(layer, 0)[KERNEL * CHANNELS:].view("<f4").reshape(VALUE_HEADS, HEAD_DIM, HEAD_DIM)
             s[VALUE_ORDER].transpose(0, 2, 1).tofile(out)
-    return n, start, prefill_finished
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "compare":
-        with open(sys.argv[2], "rb") as npu, open(sys.argv[3], "rb") as gpu:
-            n, _, _, snapshots = read_flm(mmap.mmap(npu.fileno(), 0, access=mmap.ACCESS_READ))
-            diagnose(snapshots, gpu_reference(mmap.mmap(gpu.fileno(), 0, access=mmap.ACCESS_READ), n), n)
+        with mapped_file(sys.argv[2]) as npu, mapped_file(sys.argv[3]) as gpu:
+            n, _, _, snapshots = read_flm(npu)
+            diagnose(snapshots, gpu_reference(gpu, n), n)
     else:
         convert(*sys.argv[1:4])

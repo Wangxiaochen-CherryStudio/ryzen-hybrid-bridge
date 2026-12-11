@@ -9,6 +9,7 @@
 #include <iostream>
 #include <sstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,7 +45,7 @@ static Context make_context(llama_model * model, int batch, int ubatch) {
     return context;
 }
 static std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::filesystem::path& path) {
-    std::ifstream input(path);
+    std::ifstream input(path, std::ios::binary);
     require(bool(input), "cannot read prompt");
     std::string body((std::istreambuf_iterator<char>(input)), {});
     std::string prompt = "<|im_start|>user\n" + body + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -79,7 +80,7 @@ static std::string read_state(const std::string& file) {
     return state;
 }
 static void generate(llama_context* gpu, const llama_vocab* vocab, std::vector<llama_token>& tokens,
-                     int batch, int max_output, const std::string& state_file, double request_start) {
+                     int batch, int max_output, const std::string& state_file) {
     const bool bridged = !state_file.empty();
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(llama_sampler_init_greedy(), llama_sampler_free);
     const auto start = Clock::now();
@@ -98,35 +99,34 @@ static void generate(llama_context* gpu, const llama_vocab* vocab, std::vector<l
         evaluate(gpu, tokens.data(), int(tokens.size()), batch);
     }
 
-    double first = 0, last = 0, first_clock = 0;
+    double first = 0, last = 0;
     int count = 0;
     int first_id = -1;
     std::string output;
     for (int i = 0; i < max_output; ++i) {
         auto next = llama_sampler_sample(sampler.get(), gpu, -1);
         if (llama_vocab_is_eog(vocab, next)) break;
-        char piece[512];
-        int n = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false);
-        if (n > 0) output.append(piece, n);
         last = seconds(start);
         if (i == 0) {
             first = last;
-            first_clock = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
             first_id = next;
+            std::puts("FIRST");
+            std::fflush(stdout);
         }
+        char piece[512];
+        int n = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false);
+        if (n > 0) output.append(piece, n);
         ++count;
         if (i + 1 < max_output) evaluate(gpu, &next, 1, 1);
     }
 
     const int markers = (output.find("R5F79Q") != std::string::npos) + (output.find("K8X41V") != std::string::npos);
     const double tps = last > first ? (count - 1) / (last - first) : 0;
-    const double ttft = request_start > 0 && first_clock > 0 ? first_clock - request_start : first;
     for (char& c : output) if (c == '\n' || c == '\r') c = ' ';
     printf("ANSWER %s\nRESULT {\"mode\":\"%s\",\"input\":%zu,\"gpu_prefill_tokens\":%zu,\"generated\":%d,"
-           "\"prefix_import_s\":%.6f,\"ttft_s\":%.6f,\"decode_tps\":%.6f,\"markers\":%d,\"first_id\":%d,"
-           "\"decode_start_clock\":%.9f,\"decode_end_clock\":%.9f}\n",
+           "\"prefix_import_s\":%.6f,\"decode_tps\":%.6f,\"markers\":%d,\"first_id\":%d}\n",
            output.c_str(), bridged ? "split" : "gpu", tokens.size(), bridged ? size_t(1) : tokens.size(),
-           count, import_s, ttft, tps, markers, first_id, first_clock, first_clock + last - first);
+           count, import_s, tps, markers, first_id);
     fflush(stdout);
 }
 int main(int argc, char** argv) {
@@ -145,6 +145,11 @@ int main(int argc, char** argv) {
         const int batch = std::stoi(argv[4]);
         auto gpu = make_context(model.get(), batch, std::stoi(argv[5]));
         auto vocab = llama_model_get_vocab(model.get());
+        struct PreparedPrompt {
+            std::filesystem::path request;
+            std::vector<llama_token> tokens;
+        };
+        std::optional<PreparedPrompt> prepared;
         std::cout << "READY" << std::endl;
         for (std::string line; std::getline(std::cin, line);) {
             std::istringstream request(line);
@@ -152,14 +157,26 @@ int main(int argc, char** argv) {
             request >> mode;
             if (mode == "quit") break;
             require(bool(request >> std::quoted(prompt) >> std::quoted(state)), "invalid request arguments");
-            auto tokens = tokenize(vocab, std::filesystem::u8path(prompt));
+            const auto state_path = std::filesystem::u8path(state);
+            std::vector<llama_token> tokens;
+            if (mode == "split") {
+                require(prepared && prepared->request == state_path.parent_path(),
+                        "split request has no matching prepared tokens");
+                tokens = std::move(prepared->tokens);
+                prepared.reset();
+            } else {
+                tokens = tokenize(vocab, std::filesystem::u8path(prompt));
+            }
             if (mode == "tokens") {
-                std::ofstream output(std::filesystem::u8path(state + ".part"), std::ios::binary);
+                auto part = state_path;
+                part += ".part";
+                std::ofstream output(part, std::ios::binary);
                 output.write(reinterpret_cast<const char*>(tokens.data()), (tokens.size() - 1) * sizeof(llama_token));
                 output.close();
                 require(bool(output), "could not write token IDs");
-                std::filesystem::rename(std::filesystem::u8path(state + ".part"), std::filesystem::u8path(state));
-                printf("TOKENS %zu\n", tokens.size());
+                std::filesystem::rename(part, state_path);
+                prepared = PreparedPrompt{state_path.parent_path(), std::move(tokens)};
+                printf("TOKENS %zu\n", prepared->tokens.size());
                 fflush(stdout);
                 continue;
             }
@@ -170,10 +187,9 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             } else if (mode == "gpu" || mode == "split") {
                 int output = 96;
-                double t0 = 0;
-                require(bool(request >> output >> t0) && output > 0 && tokens.size() + output <= 32768,
+                require(bool(request >> output) && output > 0 && tokens.size() + output <= 32768,
                         "prompt and output exceed the available context");
-                generate(gpu.get(), vocab, tokens, batch, output, mode == "split" ? state : "", t0);
+                generate(gpu.get(), vocab, tokens, batch, output, mode == "split" ? state : "");
             } else {
                 throw std::runtime_error("unrecognized worker command");
             }

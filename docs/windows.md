@@ -1,6 +1,6 @@
 # Windows 移植与验证
 
-880M 目标是 Radeon 880M/XDNA2 的联想小新 Pro 16 GT，使用 Windows 11。这里增加了 Windows 构建入口。Windows 上的 DLL 加载、状态内容和实际出字仍待硬件验证。
+联想小新 880M（Radeon 880M/XDNA2、Windows 11）已用 FastFlowLM 1.0.15 的原版 NPU DLL 和独立原生适配器，验证状态接力与 Vulkan 出字。下面是从 FastFlowLM 源码嵌入 worker 的构建方式，这条构建路径仍待验证。
 
 ## FastFlowLM
 

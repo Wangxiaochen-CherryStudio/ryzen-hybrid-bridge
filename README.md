@@ -37,9 +37,9 @@ python3 tools/run.py \
 
 `$FLM_BINARY` 指向 FastFlowLM 的原版启动器。构建脚本默认从指定源码构建 `libllama`，也可以传 `--llama-lib` 复用已构建的匹配库。`$FABRIC_LIB` 是包含 ggml 后端共享库的 0.38.0 runtime 目录。`$LIBCXX_ROOT` 含 `include/c++/v1` 和 `lib`。模型转换的目标目录和日志目录应当是新目录。
 
-命令会启动专用 FastFlowLM 和 Vulkan 进程，生成一行 JSON 对照结果。`--prompt` 可重复传入。首字时间包含导出、转换、导入和 Vulkan 补算的输入 token。Q4NX 转换会重排并重新量化部分张量，GPU 出字使用原始 GGUF。
+命令会启动专用 FastFlowLM 和 Vulkan 进程，每个提示生成一行 JSON 对照结果。`--prompt` 可重复传入。Python 从发送请求计到收到第一个 token 的通知，两条路径都计入一次分词。混合路径还包含状态导出、转换、导入和 Vulkan 补算的最后一个输入 token。Q4NX 转换会重排并重新量化部分张量，GPU 出字使用原始 GGUF。
 
-暂存快照随运行结束清理。Linux 实测快照写在 tmpfs。`--work-root` 可指定有足够空间的暂存目录。FastFlowLM 的内部实例仅用于这次桥接，同一进程内的常规模型推理应交给独立实例。
+每次桥接使用独立的请求目录。成功后立即清理，异常时在 FastFlowLM 停止后清理。`--work-root` 可指定有足够空间的暂存目录，例如 Linux 的 tmpfs。专用 FastFlowLM 进程在模型加载线程上处理桥接请求，加载完成的标记由桥接程序写入。更新协议后需重新构建 FastFlowLM 桥接模块和 Vulkan worker。
 
 - [890M 复测数据](docs/benchmark.md)
 - [Windows 移植与验证](docs/windows.md)
