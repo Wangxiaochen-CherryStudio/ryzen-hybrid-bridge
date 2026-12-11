@@ -15,9 +15,13 @@ import pytest
 
 import transfer
 
-MAGIC = 0x464C4D31
-START = 1234.5
-PREFILL_FINISHED = 1236.75
+# FLM2 is what a current flm_worker.cpp writes, so it is what these tests
+# build. Its two header doubles are durations rather than the absolute
+# timestamps FLM1 carried; the FLM1 path stays covered by
+# test_bridge_regressions.test_offline_flm1_snapshot_is_still_convertible.
+MAGIC = transfer.DURATION_SNAPSHOT_MAGIC
+PREFILL_S = 2.25
+SNAPSHOT_S = 0.75
 RECURRENT_ELEMENTS = (transfer.KERNEL * transfer.CHANNELS
                       + 2 * transfer.VALUE_HEADS * transfer.HEAD_DIM**2)
 
@@ -32,7 +36,8 @@ def build_snapshot(path, n, seed=0):
     rng = np.random.default_rng(seed)
     payload = {}
     with path.open("wb") as out:
-        out.write(struct.pack("<4I2d", MAGIC, n, n, transfer.LAYER_COUNT, START, PREFILL_FINISHED))
+        out.write(transfer.SNAPSHOT_HEADER.pack(
+            MAGIC, n, n, transfer.LAYER_COUNT, PREFILL_S, SNAPSHOT_S))
         for layer in range(transfer.LAYER_COUNT):
             if layer in transfer.ATTENTION:
                 buffers = [np.empty(0, dtype="<u2"),
@@ -65,8 +70,8 @@ def converted(tmp_path_factory):
     tokens = np.arange(100, 100 + n, dtype="<i4")
     tokens.tofile(tokens_path)
 
-    count, start, prefill_finished = transfer.convert(snapshot, tokens_path, target)
-    assert (count, start, prefill_finished) == (n, START, PREFILL_FINISHED)
+    assert transfer.convert(snapshot, tokens_path, target,
+                            require_durations=True) == (n, PREFILL_S, SNAPSHOT_S)
 
     data = target.read_bytes()
     keys, values, conv, delta = transfer.gpu_reference(data, n)
@@ -90,13 +95,24 @@ def test_header_and_cell_metadata(converted):
     assert np.array_equal(meta[:, 4], converted["tokens"]), "token ids"
 
 
-def test_kv_is_a_straight_precision_cast(converted):
-    """Attention layers are reinterpreted bf16 to f16, with no reordering."""
+def test_kv_keeps_its_layout_and_in_range_precision(converted):
+    """Attention layers pass through bf16_to_f16 with no reordering.
+
+    Scope: values that already fit in f16. The fixture is standard normal, so
+    nothing here reaches the f16 limit and nothing here is NaN -- the assert
+    below pins that down rather than leaving it to luck, because a wider
+    fixture would silently turn this into a test of the saturating path.
+    That path, and the NaN rejection, belong to
+    test_bridge_regressions.test_finite_fp16_and_releasable_snapshot.
+    """
     payload = converted["payload"]
     for layer in transfer.ATTENTION:
         for slot, found in ((1, converted["keys"]), (2, converted["values"])):
-            expected = transfer.bf16_to_f32(payload[layer][slot]).astype("<f2")
-            assert np.array_equal(found[layer], expected), f"layer {layer} slot {slot}"
+            source = payload[layer][slot]
+            magnitudes = np.abs(transfer.bf16_to_f32(source))
+            assert (magnitudes < transfer.F16_MAX).all(), "fixture outgrew this test's scope"
+            assert np.array_equal(found[layer], transfer.bf16_to_f16(source)), \
+                f"layer {layer} slot {slot}"
 
 
 def test_convolution_reorder_inverts(converted):
