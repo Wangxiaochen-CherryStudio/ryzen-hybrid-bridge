@@ -161,9 +161,14 @@ def parse_args():
     parser.add_argument("--max-tokens", type=int, default=96)
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--xclbin-folder", default="Qwen3.5-4B-NPU2")
+    parser.add_argument("--batch", type=int, default=2048,
+                        help="Vulkan n_batch. Only the pure-Vulkan baseline prefills in bulk.")
+    parser.add_argument("--ubatch", type=int, default=2048, help="Vulkan n_ubatch.")
     args = parser.parse_args()
     if args.max_tokens < 1 or args.max_tokens >= CONTEXT_LENGTH or args.timeout <= 0:
         parser.error("max-tokens or timeout is outside the supported range")
+    if not 1 <= args.ubatch <= args.batch <= CONTEXT_LENGTH:
+        parser.error("batch and ubatch must satisfy 1 <= ubatch <= batch <= context length")
     return args
 
 
@@ -202,7 +207,8 @@ def main():
         if attached.read_text(encoding="utf-8") != "2":
             raise RuntimeError("FastFlowLM bridge worker must be rebuilt to use the new protocol")
         gpu = cleanup.enter_context(child(
-            [args.vulkan_worker, args.cpu_backend, args.vulkan_backend, args.gguf, "2048", "2048"],
+            [args.vulkan_worker, args.cpu_backend, args.vulkan_backend, args.gguf,
+             str(args.batch), str(args.ubatch)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=vk_log,
             encoding="utf-8", errors="replace", env=env))
         vulkan = VulkanWorker(gpu, args.timeout)
