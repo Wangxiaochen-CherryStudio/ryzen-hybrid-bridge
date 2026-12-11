@@ -196,12 +196,18 @@ def main():
             for mode in modes:
                 result = (handoff(args, vulkan, flm, channel, prompt) if mode == "split"
                           else vulkan.generate(mode, prompt, args.max_tokens))
-                result.pop("markers", None)
                 result["expected_hits"] = sum(marker in result["answer"] for marker in args.expect)
                 results[mode] = result
             print(json.dumps({"prompt": prompt.name, **results}, ensure_ascii=False), flush=True)
-            if args.expect and results["split"]["expected_hits"] != len(args.expect):
-                raise RuntimeError(f"Vulkan handoff missed an expected answer for {prompt.name}")
+            # The pure-Vulkan run is the control. Timings from a control that
+            # could not answer the prompt say nothing about the handoff, so
+            # hold both runs to the same bar rather than only the bridged one.
+            for mode in modes:
+                if args.expect and results[mode]["expected_hits"] != len(args.expect):
+                    raise RuntimeError(
+                        f"The {mode} run missed an expected answer for {prompt.name}"
+                        + (" (the pure-Vulkan control is broken, so the comparison is void)"
+                           if mode == "gpu" else ""))
         gpu.stdin.write("quit\n")
         gpu.stdin.flush()
         gpu.wait(timeout=10)
