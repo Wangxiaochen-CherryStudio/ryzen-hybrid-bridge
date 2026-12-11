@@ -15,6 +15,11 @@ def main():
     parser.add_argument("--flm-source", type=Path, required=True)
     parser.add_argument("--template", type=Path, required=True,
                         help="Existing Qwen3.5-4B-NPU2 model package with tokenizer and vision assets.")
+    parser.add_argument("--link-template", action="store_true",
+                        help="Hard-link the template's assets instead of copying them. Saves the "
+                             "space, but the two packages then share inodes, so anything that "
+                             "rewrites a file in the converted package rewrites the official "
+                             "template too.")
     flm_source.add_argument(parser)
     args = parser.parse_args()
     flm_source.check(args.flm_source, args.allow_flm_revision_mismatch)
@@ -34,7 +39,7 @@ def main():
     from q4nx import create_converter
     from q4nx.models.minicpm_v_35b import RequantToQ4K
 
-    torch.set_num_threads(8)
+    torch.set_num_threads(os.cpu_count() or 1)
     model = create_converter(str(source), "")
     if model.__class__.__name__ != "Qwen35":
         parser.error("The bridge supports Qwen3.5-4B only")
@@ -43,13 +48,16 @@ def main():
         if path.name == "model.q4nx" or not path.is_file():
             continue
         destination = target / path.name
-        if path.name.startswith("tokenizer"):
-            shutil.copyfile(path, destination)
-        else:
+        # Copy by default. The template is the official NPU2 package and is
+        # awkward to replace; a shared inode means a later in-place edit of the
+        # converted package silently rewrites it.
+        if args.link_template and not path.name.startswith("tokenizer"):
             try:
                 os.link(path, destination)
+                continue
             except OSError:
-                shutil.copyfile(path, destination)
+                pass
+        shutil.copyfile(path, destination)
 
     # The native 4B xclbin uses flm_q4k for the large projections. Reuse
     # AMD's converter for this datatype when the source is a mixed GGUF.

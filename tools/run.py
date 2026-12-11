@@ -139,6 +139,13 @@ def handoff(args, vulkan, flm, channel, prompt):
     return result
 
 
+def jsonable(value):
+    """Paths and the like become strings; numbers stay numbers."""
+    if isinstance(value, list):
+        return [jsonable(item) for item in value]
+    return value if isinstance(value, (bool, int, float, str, type(None))) else str(value)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("flm", "npu-model", "vulkan-worker", "cpu-backend",
@@ -154,9 +161,14 @@ def parse_args():
     parser.add_argument("--max-tokens", type=int, default=96)
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--xclbin-folder", default="Qwen3.5-4B-NPU2")
+    parser.add_argument("--batch", type=int, default=2048,
+                        help="Vulkan n_batch. Only the pure-Vulkan baseline prefills in bulk.")
+    parser.add_argument("--ubatch", type=int, default=2048, help="Vulkan n_ubatch.")
     args = parser.parse_args()
     if args.max_tokens < 1 or args.max_tokens >= CONTEXT_LENGTH or args.timeout <= 0:
         parser.error("max-tokens or timeout is outside the supported range")
+    if not 1 <= args.ubatch <= args.batch <= CONTEXT_LENGTH:
+        parser.error("batch and ubatch must satisfy 1 <= ubatch <= batch <= context length")
     return args
 
 
@@ -171,6 +183,15 @@ def main():
             prefix="ryzen-bridge-", dir=args.work_root)))
         flm_log = cleanup.enter_context((args.log_dir / "fastflowlm.log").open("wb"))
         vk_log = cleanup.enter_context((args.log_dir / "vulkan.log").open("wb"))
+        # The two logs above stay binary: they carry a child process's raw
+        # output, whatever encoding it chose. This one is ours, so it is text.
+        # The comparison is the point of the run, and leaving it only on stdout
+        # means a run is not reproducible from its own log directory.
+        results_log = cleanup.enter_context(
+            (args.log_dir / "results.jsonl").open("w", encoding="utf-8", newline="\n"))
+        results_log.write(json.dumps({"arguments": {name: jsonable(value) for name, value
+                                                    in sorted(vars(args).items())}},
+                                     ensure_ascii=False) + "\n")
         flm_env = {**env, "FLM_BRIDGE_DIRECTORY": str(channel)}
         if args.flm_worker:
             flm_env["LD_PRELOAD"] = str(args.flm_worker)
@@ -186,7 +207,8 @@ def main():
         if attached.read_text(encoding="utf-8") != "2":
             raise RuntimeError("FastFlowLM bridge worker must be rebuilt to use the new protocol")
         gpu = cleanup.enter_context(child(
-            [args.vulkan_worker, args.cpu_backend, args.vulkan_backend, args.gguf, "2048", "2048"],
+            [args.vulkan_worker, args.cpu_backend, args.vulkan_backend, args.gguf,
+             str(args.batch), str(args.ubatch)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=vk_log,
             encoding="utf-8", errors="replace", env=env))
         vulkan = VulkanWorker(gpu, args.timeout)
@@ -198,7 +220,10 @@ def main():
                           else vulkan.generate(mode, prompt, args.max_tokens))
                 result["expected_hits"] = sum(marker in result["answer"] for marker in args.expect)
                 results[mode] = result
-            print(json.dumps({"prompt": prompt.name, **results}, ensure_ascii=False), flush=True)
+            line = json.dumps({"prompt": prompt.name, **results}, ensure_ascii=False)
+            print(line, flush=True)
+            results_log.write(line + "\n")
+            results_log.flush()
             # The pure-Vulkan run is the control. Timings from a control that
             # could not answer the prompt say nothing about the handoff, so
             # hold both runs to the same bar rather than only the bridged one.
