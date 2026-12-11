@@ -35,7 +35,7 @@ python3 tools/run.py \
   --log-dir runs/retrieval
 ~~~
 
-`$FLM_BINARY` 指向 FastFlowLM 的原版启动器。构建脚本默认从指定源码构建 `libllama`，也可以传 `--llama-lib` 复用已构建的匹配库。`$FABRIC_LIB` 是包含 ggml 后端共享库的 0.38.0 runtime 目录。`$LIBCXX_ROOT` 含 `include/c++/v1` 和 `lib`。模型转换的目标目录和日志目录应当是新目录。
+`$FLM_BINARY` 指向 FastFlowLM 的原版启动器。三个工具都会校验 `--flm-source` 是否为钉死的 `c8106a253a55`；快照布局、源码补丁和 Q4NX 转换器都绑在这个版本上，不匹配不会报错而是静默出错。如果 `$FLM_SOURCE` 是 git 仓库但 commit 不对，三个工具都会直接中止，其中 `tools/build_linux.py` 和 `tools/convert_q4nx.py` 可用 `--allow-flm-revision-mismatch` 绕过；如果它是解压出来的发布包（没有 `.git`），则无从校验，三个工具只打印一行 WARNING 继续，此时需要自己确认它确实是 v1.0.15 的源码。构建脚本默认从指定源码构建 `libllama`，也可以传 `--llama-lib` 复用已构建的匹配库。`$FABRIC_LIB` 是包含 ggml 后端共享库的 0.38.0 runtime 目录。`$LIBCXX_ROOT` 含 `include/c++/v1` 和 `lib`。模型转换的目标目录和日志目录应当是新目录。
 
 命令会启动专用 FastFlowLM 和 Vulkan 进程，每个提示生成一行 JSON 对照结果。`--prompt` 可重复传入。Python 从发送请求计到收到第一个 token 的通知，两条路径都计入一次分词。混合路径还包含状态导出、转换、导入和 Vulkan 补算的最后一个输入 token。Q4NX 转换会重排并重新量化部分张量，GPU 出字使用原始 GGUF。
 

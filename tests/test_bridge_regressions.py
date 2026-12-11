@@ -11,6 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import embed_flm
+import flm_source
 import run
 import transfer
 
@@ -134,8 +135,11 @@ class ProtocolTests(unittest.TestCase):
                 '// 预填 — UTF-8\r\n'
                 '    this->_prefix_attach(this->lm_engine, api, kImageSoftTokenId);\r\n'
             ).encode("utf-8"))
-            revision = "c8106a253a557c6641b4de792a3281d91637efa5\n"
-            with patch.object(embed_flm.subprocess, "check_output", return_value=revision), \
+            # The pin check moved into flm_source, so stub the revision lookup
+            # there. A bare temp directory is not a git checkout, which now only
+            # warns, but pinning it keeps this test on the matching-revision
+            # path rather than the unverifiable one.
+            with patch.object(flm_source, "revision", return_value=flm_source.REVISION), \
                  patch.object(sys, "argv", ["embed_flm.py", str(checkout)]), \
                  patch("builtins.print"):
                 embed_flm.main()

@@ -15,7 +15,7 @@ $base = (Resolve-Path -LiteralPath $GgmlBaseImportLibrary).Path
 $outputDirectory = (New-Item -Path $Output -ItemType Directory -Force).FullName
 Push-Location $outputDirectory
 try {
-    $flags = @("/nologo", "/std:c++17", "/EHsc", "/O2", "/MD", "/utf-8",
+    $flags = @("/nologo", "/std:c++17", "/EHsc", "/O2", "/MD", "/utf-8", "/W4",
                "/I$qvac/include", "/I$qvac/ggml/include", "/Fe:vulkan-worker.exe")
     & cl.exe @flags $source $llama $ggml $base
     if ($LASTEXITCODE -ne 0) {

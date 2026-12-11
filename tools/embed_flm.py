@@ -1,16 +1,16 @@
 """Add the bridge export worker to a dedicated FastFlowLM v1.0.15 checkout."""
 import argparse
 from pathlib import Path
-import subprocess
+
+import flm_source
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     checkout = parser.parse_args().checkout.resolve()
-    rev = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip()
-    if rev != "c8106a253a557c6641b4de792a3281d91637efa5":
-        raise SystemExit("Use a dedicated FastFlowLM v1.0.15 checkout at c8106a253.")
+    # No override here: this rewrites FastFlowLM's source by exact string match.
+    flm_source.check(checkout, overridable=False)
     root = Path(__file__).resolve().parents[1]
     source = checkout / "src/common/AutoModel/modeling_qwen3_5vl.cpp"
     include = source.with_name("ryzen_bridge_worker.inc")
