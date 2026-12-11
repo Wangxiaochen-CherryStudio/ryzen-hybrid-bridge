@@ -70,17 +70,29 @@ def main():
     fabric, libcxx = args.fabric_lib, args.libcxx_root
     llama = args.llama_lib if args.llama_lib else build_llama(qvac, fabric, libcxx, output)
     rpath = ":".join(map(str, (fabric, llama, libcxx / "lib")))
+    # The FastFlowLM, QVAC and XRT headers go in with -isystem rather than -I.
+    # They are not ours to fix, and under -Wall -Wextra they bury our own
+    # warnings: on a baseline (non-AVX512) build of flm_worker.cpp, typedef.hpp
+    # and causal_lm.hpp alone emit a wall of -Wunused-parameter.
+    #
+    # -Wno-psabi covers the rest of that wall. The dev kit returns __m256/__m512
+    # by value from inline functions, and -Wpsabi fires at code generation
+    # rather than at the header, so -isystem is not guaranteed to reach it. It
+    # is passed unconditionally: a target that has the ISA has nothing to
+    # report, so it costs those builds nothing, and conditioning it would mean
+    # hand-keeping a list of which -march values imply AVX512.
     subprocess.run([
-        "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-pthread",
+        "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wno-psabi",
+        "-shared", "-fPIC", "-pthread",
         *(["-march=" + args.march] if args.march else []),
-        "-I", str(flm / "flm-dev-kit/FLM_DLL/include"),
-        "-I", str(flm / "src/include"), "-I", str(args.xrt_include),
+        "-isystem", str(flm / "flm-dev-kit/FLM_DLL/include"),
+        "-isystem", str(flm / "src/include"), "-isystem", str(args.xrt_include),
         str(root / "src/flm_worker.cpp"), "-o", str(output / "flm-worker.so"),
     ], check=True)
     subprocess.run([
         "clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-stdlib=libc++",
         "-isystem", str(libcxx / "include/c++/v1"),
-        "-I", str(qvac / "include"), "-I", str(qvac / "ggml/include"),
+        "-isystem", str(qvac / "include"), "-isystem", str(qvac / "ggml/include"),
         str(root / "src/vulkan_worker.cpp"),
         "-L", str(llama), "-L", str(fabric), "-L", str(libcxx / "lib"),
         "-Wl,-rpath," + rpath, "-lllama", "-lqvac-ggml-1", "-lqvac-ggml-base-1",
