@@ -1,0 +1,28 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    # The conversion tests are pure numpy: no NPU, GPU or model weights.
+    # Windows earns a column of its own. The bridge's Windows-specific bugs
+    # were an mmap handle outliving the conversion and CRLF reaching a
+    # generated source file, and both reproduce on a runner with no hardware.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Byte-compile the tools
+        run: python -m compileall -q tools
+      - run: pytest -q
