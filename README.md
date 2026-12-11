@@ -39,7 +39,7 @@ python3 tools/run.py \
 
 命令会启动专用 FastFlowLM 和 Vulkan 进程，生成一行 JSON 对照结果。`--prompt` 可重复传入。首字时间包含导出、转换、导入和 Vulkan 补算的输入 token。Q4NX 转换会重排并重新量化部分张量，GPU 出字使用原始 GGUF。
 
-暂存快照随运行结束清理。Linux 实测快照写在 tmpfs。`--work-root` 可指定有足够空间的暂存目录。FastFlowLM 的内部实例仅用于这次桥接，同一进程内的常规模型推理应交给独立实例。
+暂存快照随运行结束清理。Linux 实测快照写在 tmpfs。`--work-root` 可指定有足够空间的暂存目录。FastFlowLM 的内部实例仅用于这次桥接，同一进程内的常规模型推理应交给独立实例。导出线程直接对引擎调 `clear_context()` 和 `prefill()`，而 `flm serve` 的 HTTP 端口全程是开着的；桥接侧无法给 FastFlowLM 自己的推理路径加锁，所以这个约束只能由调用方保证。如果在一次导出进行中有其他请求改动了上下文，`state_read` 返回的长度会对不上，导出以 `FastFlowLM did not export the complete prefix` 失败——这是唯一的检测手段，不是防护手段。后续要把这套做成常驻服务（见 [Cherry Studio 接入说明](docs/cherry-studio.md)），就需要在 FastFlowLM 侧把引擎访问串行化，而不是靠约定。
 
 - [890M 复测数据](docs/benchmark.md)
 - [Windows 移植与验证](docs/windows.md)

@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,22 @@ static void write_value(std::ofstream& output, T value) {
 static void write_buffer(std::ofstream& output, const buffer<bf16>& data) {
     write_value(output, uint64_t(data.size()));
     if (data.size()) output.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(bf16));
+}
+
+// run.py polls this directory, so a reader can arrive between the open and the
+// flush and see a file that exists but is empty. The state hand-off already
+// writes through a temporary; do the same for the small status files, or a
+// failed export can surface in run.py as RuntimeError("").
+static void publish(const std::filesystem::path& work, const char* name, const std::string& body) {
+    const auto temporary = work / (std::string(name) + ".part");
+    {
+        std::ofstream output(temporary, std::ios::binary);
+        output << body;
+        output.close();
+        if (!output) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(temporary, work / name, ec);
 }
 
 static void process_request(causal_lm* engine, const flm_state_api* api,
@@ -83,26 +100,70 @@ static void process_request(causal_lm* engine, const flm_state_api* api,
                  tokens.size(), prefill_finished - start, timestamp() - prefill_finished);
 }
 
-static void attach(causal_lm* engine, const flm_state_api* api) {
+// The export thread outlives attach() and touches the engine on every request,
+// so it has to stand down before FastFlowLM destroys that engine. run.py
+// normally stops the process with SIGTERM, where no destructor runs at all;
+// this covers the orderly exit, where the alternative is the thread calling
+// prefill() on a destroyed engine while the process unwinds.
+static std::atomic<bool> stopping{false};
+static std::atomic<bool> inside_engine{false};
+
+struct stand_down {
+    ~stand_down() {
+        stopping.store(true, std::memory_order_release);
+        // Bounded and best effort. The thread stays detached on purpose: a
+        // join would park shutdown behind an NPU prefill that is already in
+        // flight and cannot be interrupted. Waiting a little is worth it;
+        // waiting forever is not.
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        while (inside_engine.load(std::memory_order_acquire) && Clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+
+// Never throws. On the LD_PRELOAD path this runs underneath an extern "C"
+// interposer called by FastFlowLM, which need not share this module's C++
+// runtime: build_linux.py already builds this file with g++/libstdc++ and the
+// Vulkan worker with clang/libc++, and a std::runtime_error raised by one is
+// not the type the other would catch. Declining to attach leaves no "attached"
+// file, which run.py already reports as "FastFlowLM loaded without the bridge
+// export worker".
+static void attach(causal_lm* engine, const flm_state_api* api) noexcept {
     const char* directory = std::getenv("FLM_BRIDGE_DIRECTORY");
     if (!directory || !api) return;
-    if (api->version != 1) throw std::runtime_error("unrecognized FastFlowLM state API");
+    if (api->version != 1) {
+        std::fprintf(stderr, "BRIDGE_NPU_ERROR unrecognized FastFlowLM state API version %d\n",
+                     api->version);
+        return;
+    }
 
     static std::once_flag start_worker;
-    std::call_once(start_worker, [engine, api, work = std::filesystem::u8path(directory)] {
-        std::ofstream(work / "attached") << api->version;
-        std::thread([engine, api, work] {
-            for (;;) {
-                try {
-                    process_request(engine, api, work);
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "BRIDGE_NPU_ERROR %s\n", e.what());
-                    std::ofstream(work / "error") << e.what();
+    try {
+        std::call_once(start_worker, [engine, api, work = std::filesystem::u8path(directory)] {
+            static stand_down guard;
+            std::thread([engine, api, work] {
+                while (!stopping.load(std::memory_order_acquire)) {
+                    try {
+                        inside_engine.store(true, std::memory_order_release);
+                        process_request(engine, api, work);
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "BRIDGE_NPU_ERROR %s\n", e.what());
+                        publish(work, "error", e.what());
+                    }
+                    inside_engine.store(false, std::memory_order_release);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-        }).detach();
-    });
+            }).detach();
+            // Written last: "attached" now means the worker really started,
+            // not just that this function was reached.
+            publish(work, "attached", std::to_string(api->version));
+        });
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "BRIDGE_NPU_ERROR could not start the export worker: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "BRIDGE_NPU_ERROR could not start the export worker\n");
+    }
 }
 
 } // namespace ryzen_bridge
@@ -111,7 +172,17 @@ static void attach(causal_lm* engine, const flm_state_api* api) {
 extern "C" const flm_state_api* qwen3_5vl_state_api(void* engine) {
     using StateApi = const flm_state_api* (*)(void*);
     static const auto real_api = reinterpret_cast<StateApi>(dlsym(RTLD_NEXT, "qwen3_5vl_state_api"));
-    if (!real_api) throw std::runtime_error("could not resolve qwen3_5vl_state_api");
+    if (!real_api) {
+        // Unwinding out of here would cross back into FastFlowLM, which need
+        // not share this module's C++ runtime, so the exception would most
+        // likely reach std::terminate with nothing printed. An unresolvable
+        // symbol means the preload is broken past recovery; say so and stop.
+        // run.py reports the exit as "FastFlowLM exited while loading" and the
+        // reason is the last line of fastflowlm.log.
+        std::fprintf(stderr, "BRIDGE_NPU_ERROR could not resolve qwen3_5vl_state_api via RTLD_NEXT\n");
+        std::fflush(stderr);
+        std::abort();
+    }
     const auto* api = real_api(engine);
     ryzen_bridge::attach(static_cast<causal_lm*>(engine), api);
     return api;
