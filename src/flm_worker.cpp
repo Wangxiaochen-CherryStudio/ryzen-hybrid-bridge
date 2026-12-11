@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -243,6 +245,64 @@ static bool check_bf16_finite(const uint16_t* src, size_t count) {
     return check_bf16_finite_scalar(src, count);
 }
 
+static void cleanup_partial_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+#ifdef _WIN32
+static std::string format_win32_error(const char* prefix, DWORD err) {
+    if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) {
+        return std::string(prefix) + ": No space left on device (ENOSPC)";
+    }
+    return std::string(prefix) + " (win32 error " + std::to_string(err) + ")";
+}
+#else
+static std::string format_posix_error(const char* prefix, int err) {
+    if (err == ENOSPC) {
+        return std::string(prefix) + ": No space left on device (ENOSPC)";
+    }
+    const char* msg = std::strerror(err);
+    std::string out(prefix);
+    if (msg && *msg) {
+        out += ": ";
+        out += msg;
+    }
+    out += " (errno " + std::to_string(err) + ")";
+    return out;
+}
+
+static int allocate_file_space(int fd, size_t size) {
+    if (size == 0 || size > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
+        return EOVERFLOW;
+    }
+    const off_t length = static_cast<off_t>(size);
+#ifdef __linux__
+    for (;;) {
+        if (::fallocate(fd, 0, 0, length) == 0) return 0;
+        const int err = errno;
+        if (err == EINTR) continue;
+        if (err != EOPNOTSUPP && err != ENOSYS) return err;
+        break;
+    }
+#endif
+#if !defined(__APPLE__)
+    int err = 0;
+    do {
+        err = ::posix_fallocate(fd, 0, length);
+    } while (err == EINTR);
+    return err;
+#else
+    fstore_t store{F_ALLOCATECONTIG, F_PEOFPOSMODE, 0, length, 0};
+    if (::fcntl(fd, F_PREALLOCATE, &store) != 0) {
+        store.fst_flags = F_ALLOCATEALL;
+        ::fcntl(fd, F_PREALLOCATE, &store);
+    }
+    return ::ftruncate(fd, length) == 0 ? 0 : errno;
+#endif
+}
+#endif
+
 class WritableMappedFile {
 public:
     WritableMappedFile(const std::filesystem::path& path, size_t size) : size_(size) {
@@ -250,37 +310,51 @@ public:
         file_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) {
-            throw std::runtime_error("could not open direct checkpoint for writing");
+            throw std::runtime_error(format_win32_error("could not open direct checkpoint for writing",
+                                                        GetLastError()));
         }
         LARGE_INTEGER li;
         li.QuadPart = static_cast<LONGLONG>(size_);
         if (!SetFilePointerEx(file_, li, nullptr, FILE_BEGIN) || !SetEndOfFile(file_)) {
+            const DWORD err = GetLastError();
             close();
-            throw std::runtime_error("could not size direct checkpoint");
+            cleanup_partial_file(path);
+            throw std::runtime_error(format_win32_error("could not size direct checkpoint", err));
         }
         mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READWRITE,
                                       static_cast<DWORD>(size_ >> 32),
                                       static_cast<DWORD>(size_ & 0xFFFFFFFFu), nullptr);
         if (!mapping_) {
+            const DWORD err = GetLastError();
             close();
-            throw std::runtime_error("could not map direct checkpoint");
+            cleanup_partial_file(path);
+            throw std::runtime_error(format_win32_error("could not map direct checkpoint", err));
         }
         data_ = static_cast<uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, size_));
         if (!data_) {
+            const DWORD err = GetLastError();
             close();
-            throw std::runtime_error("could not map view of direct checkpoint");
+            cleanup_partial_file(path);
+            throw std::runtime_error(format_win32_error("could not map view of direct checkpoint", err));
         }
 #else
         fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
-        if (fd_ < 0) throw std::runtime_error("could not open direct checkpoint for writing");
-        if (::ftruncate(fd_, static_cast<off_t>(size_)) != 0) {
+        if (fd_ < 0) {
+            throw std::runtime_error(format_posix_error("could not open direct checkpoint for writing", errno));
+        }
+        // Pre-allocate backing pages before mmap so a full tmpfs fails cleanly with ENOSPC instead of SIGBUS.
+        const int alloc_err = allocate_file_space(fd_, size_);
+        if (alloc_err != 0) {
             close();
-            throw std::runtime_error("could not size direct checkpoint");
+            cleanup_partial_file(path);
+            throw std::runtime_error(format_posix_error("could not allocate direct checkpoint", alloc_err));
         }
         void* mapped = ::mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
         if (mapped == MAP_FAILED) {
+            const int map_err = errno;
             close();
-            throw std::runtime_error("could not mmap direct checkpoint");
+            cleanup_partial_file(path);
+            throw std::runtime_error(format_posix_error("could not mmap direct checkpoint", map_err));
         }
         data_ = static_cast<uint8_t*>(mapped);
 #endif
@@ -616,6 +690,18 @@ static void process_request(causal_lm* engine, const flm_state_api* api,
                  tokens.size(), prefill_s, seconds(prefill_finished));
 }
 
+static std::string format_request_error(const char* detail) {
+    if (!detail || !*detail) return "FastFlowLM failed to export the state. See fastflowlm.log.";
+    std::string safe;
+    safe.reserve(std::strlen(detail));
+    for (const char* p = detail; *p; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        safe.push_back(c >= 0x20 && c <= 0x7Eu ? static_cast<char>(c) : '?');
+    }
+    if (safe.empty()) return "FastFlowLM failed to export the state. See fastflowlm.log.";
+    return "FastFlowLM failed to export the state: " + safe + ". See fastflowlm.log.";
+}
+
 static void serve(causal_lm* engine, const flm_state_api* api, const std::filesystem::path& work) {
     if (api->version != 1) throw std::runtime_error("unrecognized FastFlowLM state API");
     std::unique_ptr<flm_state, void (*)(flm_state*)> cached_state(nullptr, api->state_free);
@@ -637,8 +723,12 @@ static void serve(causal_lm* engine, const flm_state_api* api, const std::filesy
                     process_request(engine, api, request, cached_state);
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "BRIDGE_NPU_ERROR %s\n", e.what());
+                    std::fflush(stderr);
+                    for (const char* part : {"vulkan.part", "state.part", "meta.json.part"}) {
+                        cleanup_partial_file(request / part);
+                    }
                     try {
-                        publish_text(request / "error", "FastFlowLM failed to export the state. See fastflowlm.log.");
+                        publish_text(request / "error", format_request_error(e.what()));
                     } catch (const std::exception&) {
                     }
                 }

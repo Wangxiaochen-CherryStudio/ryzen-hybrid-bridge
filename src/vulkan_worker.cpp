@@ -50,6 +50,140 @@ static std::string wide_to_utf8(const wchar_t* wstr) {
             "UTF-8 argument conversion failed");
     return out;
 }
+
+static std::wstring utf8_to_wide(const std::string& str) {
+    if (str.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str.data(),
+                                           static_cast<int>(str.size()), nullptr, 0);
+    require(needed > 0, "UTF-8 path conversion failed");
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    require(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str.data(),
+                                static_cast<int>(str.size()), out.data(), needed) == needed,
+            "UTF-8 path conversion failed");
+    return out;
+}
+
+// ggml_backend_load(const char*) constructs std::filesystem::path(const char*), which decodes
+// narrow paths with the Windows ANSI/OEM code page instead of UTF-8.
+static bool try_encode_for_fs_path(const std::wstring& wide, std::string& narrow_out) {
+    if (wide.empty()) {
+        narrow_out.clear();
+        return true;
+    }
+    const UINT cp = AreFileApisANSI() ? CP_ACP : CP_OEMCP;
+    const DWORD flags = (cp == CP_UTF8) ? 0 : WC_NO_BEST_FIT_CHARS;
+    BOOL used_default = FALSE;
+    BOOL* used_ptr = (cp == CP_UTF8) ? nullptr : &used_default;
+    const int needed = WideCharToMultiByte(cp, flags, wide.data(), static_cast<int>(wide.size()),
+                                           nullptr, 0, nullptr, used_ptr);
+    if (needed <= 0 || used_default) return false;
+    std::string candidate(static_cast<size_t>(needed), '\0');
+    const int written = WideCharToMultiByte(cp, flags, wide.data(), static_cast<int>(wide.size()),
+                                            candidate.data(), needed, nullptr, used_ptr);
+    if (written != needed || used_default) return false;
+    try {
+        if (std::filesystem::path(candidate).wstring() != wide) return false;
+    } catch (...) {
+        return false;
+    }
+    narrow_out = std::move(candidate);
+    return true;
+}
+
+class ScopedCurrentDirectory {
+public:
+    explicit ScopedCurrentDirectory(const std::filesystem::path& target) {
+        const DWORD needed = GetCurrentDirectoryW(0, nullptr);
+        if (needed == 0) return;
+        std::wstring current(static_cast<size_t>(needed), L'\0');
+        const DWORD len = GetCurrentDirectoryW(needed, current.data());
+        if (len == 0 || len >= needed) return;
+        current.resize(static_cast<size_t>(len));
+        if (SetCurrentDirectoryW(target.c_str())) {
+            previous_ = std::move(current);
+            active_ = true;
+        }
+    }
+
+    ~ScopedCurrentDirectory() {
+        if (active_) SetCurrentDirectoryW(previous_.c_str());
+    }
+
+    bool active() const { return active_; }
+
+    ScopedCurrentDirectory(const ScopedCurrentDirectory&) = delete;
+    ScopedCurrentDirectory& operator=(const ScopedCurrentDirectory&) = delete;
+
+private:
+    std::wstring previous_;
+    bool active_ = false;
+};
+
+static ggml_backend_reg_t load_backend_module(const std::string& utf8_path) {
+    std::error_code ec;
+    const std::filesystem::path wide_path(utf8_to_wide(utf8_path));
+    const std::filesystem::path abs_path = wide_path.is_absolute()
+        ? wide_path
+        : std::filesystem::absolute(wide_path, ec);
+    if (ec || !std::filesystem::is_regular_file(abs_path, ec)) return nullptr;
+
+    std::string narrow;
+    if (try_encode_for_fs_path(abs_path.wstring(), narrow)) {
+        return ggml_backend_load(narrow.c_str());
+    }
+
+    const DWORD short_needed = GetShortPathNameW(abs_path.c_str(), nullptr, 0);
+    if (short_needed > 0) {
+        std::wstring short_wide(static_cast<size_t>(short_needed), L'\0');
+        const DWORD short_len = GetShortPathNameW(abs_path.c_str(), short_wide.data(), short_needed);
+        if (short_len > 0 && short_len < short_needed) {
+            short_wide.resize(static_cast<size_t>(short_len));
+            if (try_encode_for_fs_path(short_wide, narrow)) {
+                return ggml_backend_load(narrow.c_str());
+            }
+        }
+    }
+
+    const std::wstring filename = abs_path.filename().wstring();
+    if (!abs_path.parent_path().empty() && try_encode_for_fs_path(filename, narrow)) {
+        ScopedCurrentDirectory cwd_guard(abs_path.parent_path());
+        if (cwd_guard.active()) {
+            return ggml_backend_load(narrow.c_str());
+        }
+    }
+
+    DWORD old_mode = 0;
+    const BOOL restore_mode = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &old_mode);
+    HMODULE handle = LoadLibraryExW(abs_path.c_str(), nullptr,
+                                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (restore_mode) SetThreadErrorMode(old_mode, nullptr);
+    if (!handle) return nullptr;
+
+    using ScoreFn = int (*)();
+    using InitFn = ggml_backend_reg_t (*)();
+    auto score_fn = reinterpret_cast<ScoreFn>(reinterpret_cast<void*>(GetProcAddress(handle, "ggml_backend_score")));
+    if (score_fn && score_fn() == 0) {
+        FreeLibrary(handle);
+        return nullptr;
+    }
+    auto init_fn = reinterpret_cast<InitFn>(reinterpret_cast<void*>(GetProcAddress(handle, "ggml_backend_init")));
+    if (!init_fn) {
+        FreeLibrary(handle);
+        return nullptr;
+    }
+    ggml_backend_reg_t reg = init_fn();
+    if (!reg) {
+        FreeLibrary(handle);
+        return nullptr;
+    }
+    // Keep handle loaded for process lifetime, matching ggml_backend_registry::~ggml_backend_registry.
+    ggml_backend_register(reg);
+    return reg;
+}
+#else
+static ggml_backend_reg_t load_backend_module(const std::string& path) {
+    return ggml_backend_load(path.c_str());
+}
 #endif
 
 class MappedFile {
@@ -251,8 +385,8 @@ static int run_worker(const std::vector<std::string>& args) {
             if (args[6] == "bf16") kv_type = GGML_TYPE_BF16;
             else if (args[6] != "f16") throw std::runtime_error("unsupported KV cache type");
         }
-        require(ggml_backend_load(args[1].c_str()) != nullptr, "CPU backend load failed");
-        require(ggml_backend_load(args[2].c_str()) != nullptr, "Vulkan backend load failed");
+        require(load_backend_module(args[1]) != nullptr, "CPU backend load failed");
+        require(load_backend_module(args[2]) != nullptr, "Vulkan backend load failed");
         auto gpu_dev = ggml_backend_dev_by_name("Vulkan0");
         require(gpu_dev != nullptr, "Vulkan device missing");
         llama_backend_init();
@@ -287,6 +421,7 @@ static int run_worker(const std::vector<std::string>& args) {
                 tokens = std::move(prepared->tokens);
                 prepared.reset();
             } else {
+                prepared.reset();
                 tokens = tokenize(vocab, std::filesystem::u8path(prompt));
             }
             if (mode == "tokens") {

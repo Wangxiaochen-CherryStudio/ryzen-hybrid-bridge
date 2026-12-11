@@ -192,6 +192,45 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(bypass_calls[0][0], "gpu")
             self.assertEqual(bypass_calls[0][1], "-")
 
+    def test_direct_handoff_surfaces_enospc_and_recovers_next_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            channel = Path(directory)
+            prompt = channel / "prompt.txt"
+            process = SimpleNamespace(poll=lambda: None)
+            requests = []
+
+            def direct_request(action, _prompt, tokens_file, _prefix, *extra):
+                req = tokens_file.parent
+                requests.append(req)
+                if len(requests) == 1:
+                    (req / "error").write_text(
+                        "FastFlowLM failed to export the state: could not allocate direct checkpoint: "
+                        "No space left on device (ENOSPC). See fastflowlm.log.",
+                        encoding="utf-8",
+                    )
+                    return "7383 7168", "", None
+                (req / "vulkan.bin").write_bytes(b"direct-ckpt")
+                (req / "meta.json").write_text(json.dumps({
+                    "npu_prefill_tokens": 512,
+                    "prefill_s": 0.4,
+                    "snapshot_s": 0.02,
+                    "checkpoint_bytes": 11,
+                }), encoding="utf-8")
+                return "600 512", "", None
+
+            worker = SimpleNamespace(
+                request=direct_request,
+                generate=lambda mode, _p, _m, state, _s: {"mode": mode, "state": str(state)},
+            )
+            options = SimpleNamespace(timeout=1, max_tokens=10, transfer="direct", max_gpu_tail=256, min_bridge_tokens=0)
+            with self.assertRaisesRegex(RuntimeError, "ENOSPC"):
+                run.handoff(options, worker, process, channel, prompt)
+            self.assertFalse(requests[0].exists())
+
+            recovered = run.handoff(options, worker, process, channel, prompt)
+            self.assertEqual(recovered["npu_prefill_tokens"], 512)
+            self.assertFalse(requests[1].exists())
+
     def test_embed_preserves_utf8_and_writes_lf(self):
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory)
