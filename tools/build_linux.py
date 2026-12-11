@@ -17,7 +17,7 @@ set_target_properties(ggml::ggml PROPERTIES
     INTERFACE_LINK_LIBRARIES ggml::base
     INTERFACE_INCLUDE_DIRECTORIES "{qvac}/ggml/include"
     INTERFACE_COMPILE_DEFINITIONS "GGML_BACKEND_DL;GGML_SHARED")
-"""
+""", encoding="utf-8", newline="\n"
     )
     build = output / "qvac"
     libcxx_flags = f'-stdlib=libc++ -isystem "{libcxx}/include/c++/v1"'

@@ -5,13 +5,12 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import socket
 import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
 from transfer import convert
 
@@ -39,19 +38,34 @@ def loopback_port():
         return bound.getsockname()[1]
 
 
-def ready(process, port, timeout):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def wait_for_file(process, path, timeout):
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while not path.is_file():
+        error = path.parent / "error"
+        if error.is_file():
+            raise RuntimeError(error.read_text(encoding="utf-8"))
         if process.poll() is not None:
-            raise RuntimeError("FastFlowLM exited while loading")
+            raise RuntimeError(f"FastFlowLM exited while waiting for {path.name}. See fastflowlm.log.")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for FastFlowLM {path.name}")
+        time.sleep(0.003)
+
+
+@contextmanager
+def bridge_child(command, channel, **options):
+    with child(command, **options) as process:
         try:
-            with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=0.5) as response:
-                if response.status == 200:
-                    return
-        except (OSError, urllib.error.URLError):
-            time.sleep(0.15)
-    raise TimeoutError("FastFlowLM did not become ready")
+            yield process
+        finally:
+            if process.poll() is None:
+                try:
+                    (channel / "quit").touch()
+                    wait_for_file(process, channel / "stopped", 5)
+                except (OSError, RuntimeError):
+                    # If a kernel is stuck, bypass process teardown while it still owns the engine.
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
 
 
 class VulkanWorker:
@@ -64,23 +78,26 @@ class VulkanWorker:
 
     def _read(self):
         for line in self.process.stdout:
-            self.output.put(line.rstrip("\r\n"))
-        self.output.put(None)
+            self.output.put((line.rstrip("\r\n"), time.perf_counter()))
+        self.output.put((None, None))
 
     def wait_for(self, prefix):
         answer = ""
+        first = None
         deadline = time.monotonic() + self.timeout
         while True:
             try:
-                line = self.output.get(timeout=max(0, deadline - time.monotonic()))
+                line, received = self.output.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty as error:
                 raise TimeoutError(f"Timed out waiting for Vulkan {prefix}") from error
             if line is None:
                 raise RuntimeError(f"Vulkan worker exited while waiting for {prefix}")
+            if line == "FIRST":
+                first = received
             if line.startswith("ANSWER "):
                 answer = line[7:]
             if line.startswith(prefix):
-                return line[len(prefix):], answer
+                return line[len(prefix):], answer, first
 
     def request(self, action, prompt, state, prefix, *extra):
         quoted = (json.dumps(str(path), ensure_ascii=False) for path in (prompt, state))
@@ -89,40 +106,36 @@ class VulkanWorker:
         self.process.stdin.flush()
         return self.wait_for(prefix)
 
-    def generate(self, mode, prompt, output, state="-", start=0):
-        metrics, answer = self.request(mode, prompt, state, "RESULT ", output, f"{start:.9f}")
-        return {**json.loads(metrics), "answer": answer}
+    def generate(self, mode, prompt, output, state="-", start=None):
+        if start is None:
+            start = time.perf_counter()
+        metrics, answer, first = self.request(mode, prompt, state, "RESULT ", output)
+        result = json.loads(metrics)
+        if result["generated"] and first is None:
+            raise RuntimeError("Vulkan worker must be rebuilt to report the first token")
+        return {**result, "ttft_s": first - start if first is not None else None, "answer": answer}
 
 
 def handoff(args, vulkan, flm, channel, prompt):
+    request = Path(tempfile.mkdtemp(prefix="request-", dir=channel))
     snapshot, token_ids, translated = (
-        channel / name for name in ("state.bin", "in-flight.tokens", "vulkan.bin")
+        request / name for name in ("state.bin", "in-flight.tokens", "vulkan.bin")
     )
-    for name in ("state.bin", "in-flight.tokens", "error"):
-        (channel / name).unlink(missing_ok=True)
-    count, _ = vulkan.request("tokens", prompt, channel / "request.tokens", "TOKENS ")
-    deadline = time.monotonic() + args.timeout
-    while not snapshot.is_file():
-        error = channel / "error"
-        if error.is_file():
-            raise RuntimeError(error.read_text())
-        if flm.poll() is not None:
-            raise RuntimeError("FastFlowLM exited before exporting the state")
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Timed out waiting for FastFlowLM state")
-        time.sleep(0.003)
-
-    available = time.monotonic()
-    tokens, start, prefill_finished = convert(snapshot, token_ids, translated)
-    translated_at = time.monotonic()
+    start = time.perf_counter()
+    count, _, _ = vulkan.request("tokens", prompt, request / "request.tokens", "TOKENS ")
+    wait_for_file(flm, snapshot, args.timeout)
+    translate_start = time.perf_counter()
+    tokens, prefill_s, snapshot_s = convert(snapshot, token_ids, translated, require_durations=True)
+    translate_s = time.perf_counter() - translate_start
     if tokens != int(count) - 1:
         raise RuntimeError("Expected exactly one unprocessed prompt token")
-    result = vulkan.generate("split", prompt, args.max_tokens, translated, start)
+    result = vulkan.generate("split", "-", args.max_tokens, translated, start)
     result.update(npu_prefill_tokens=tokens,
-                  prefill_s=prefill_finished - start,
-                  snapshot_s=available - prefill_finished,
-                  translate_s=translated_at - available,
+                  prefill_s=prefill_s,
+                  snapshot_s=snapshot_s,
+                  translate_s=translate_s,
                   snapshot_bytes=snapshot.stat().st_size)
+    shutil.rmtree(request)
     return result
 
 
@@ -156,21 +169,22 @@ def main():
     with ExitStack() as cleanup:
         channel = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
             prefix="ryzen-bridge-", dir=args.work_root)))
-        flm_log = cleanup.enter_context((args.log_dir / "fastflowlm.log").open("w"))
-        vk_log = cleanup.enter_context((args.log_dir / "vulkan.log").open("w"))
+        flm_log = cleanup.enter_context((args.log_dir / "fastflowlm.log").open("wb"))
+        vk_log = cleanup.enter_context((args.log_dir / "vulkan.log").open("wb"))
         flm_env = {**env, "FLM_BRIDGE_DIRECTORY": str(channel)}
         if args.flm_worker:
             flm_env["LD_PRELOAD"] = str(args.flm_worker)
-        flm = cleanup.enter_context(child(
+        flm = cleanup.enter_context(bridge_child(
             [args.flm, "serve", "--host", "127.0.0.1", "--port", str(port),
              "--model-dir", args.npu_model, "--family", "qwen3.5",
              "--xclbin-folder", args.xclbin_folder, "-c", str(CONTEXT_LENGTH),
              "--prefix-slots", "0"],
-            stdout=flm_log, stderr=subprocess.STDOUT,
+            channel, stdout=flm_log, stderr=subprocess.STDOUT,
             env=flm_env))
-        ready(flm, port, args.timeout)
-        if not (channel / "attached").exists():
-            raise RuntimeError("FastFlowLM loaded without the bridge export worker")
+        attached = channel / "attached"
+        wait_for_file(flm, attached, args.timeout)
+        if attached.read_text(encoding="utf-8") != "2":
+            raise RuntimeError("FastFlowLM bridge worker must be rebuilt to use the new protocol")
         gpu = cleanup.enter_context(child(
             [args.vulkan_worker, args.cpu_backend, args.vulkan_backend, args.gguf, "2048", "2048"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=vk_log,
