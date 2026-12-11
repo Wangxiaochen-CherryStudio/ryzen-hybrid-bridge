@@ -1,10 +1,21 @@
 # 890M 复测
 
-极摩客 EVO-X1 Pro，Ryzen AI 9 HX 470，Radeon 890M，Omarchy Linux。7,383 输入 token，至多输出 96 token。单次配对测试，首字包含状态交接开销。
+极摩客 EVO-X1 Pro，Ryzen AI 9 HX 470，Radeon 890M，Omarchy Linux，暂存目录位于 `/dev/shm`（tmpfs），至多输出 96 token。两条路径均以 Python `perf_counter()` 从发起请求计到收到首 token 通知，均计入一次分词并找回全部验收码。
 
-| GGUF | 纯 Vulkan 首字 | 接力首字 | 纯 Vulkan 出字 | 接力出字 |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen3.5-4B UD-Q4_K_XL | 9.18 s | 5.57 s | 24.08 tok/s | 24.46 tok/s |
-| Qwen3.5-4B UD-IQ2_XXS | 8.44 s | 5.54 s | 39.23 tok/s | 39.65 tok/s |
+## 端到端对照（P1：`--transfer direct --kv-type f16 --max-gpu-tail 256`）
 
-两次接力均在 Vulkan 上补算了 1 个输入 token，随后生成 96 个 token，并找回仓储样本前后两处的验收码。纯 Vulkan 对照处理全部 7,383 个输入 token。
+| GGUF | 输入 token | 纯 Vulkan 首字 | PR #6 基线首字 | P1 接力首字 | 相对纯 Vulkan | 纯 Vulkan / P1 出字 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5-4B UD-Q4_K_XL | 4,107 | 5.24 s | 3.36 s | **2.70 s** | **1.94×** | 24.52 / **24.89 tok/s** |
+| Qwen3.5-4B UD-Q4_K_XL | 7,383 | 9.63 s | 5.48 s | **4.85 s** | **1.99×** | 23.94 / **24.47 tok/s** |
+| Qwen3.5-4B UD-Q4_K_XL | 14,421 | 19.74 s | 11.62 s | **10.58 s** | **1.87×** | 22.60 / **22.94 tok/s** |
+| Qwen3.5-4B UD-IQ2_XXS | 4,107 | 5.17 s | — | **2.70 s** | **1.91×** | 40.04 / **40.76 tok/s** |
+| Qwen3.5-4B UD-IQ2_XXS | 7,383 | 8.98 s | 5.65 s | **4.85 s** | **1.85×** | 38.95 / **39.29 tok/s** |
+
+*(注：`UD-IQ2_XXS` 在 14,421 token 样本上因低比特量化自身精度限制，纯 Vulkan 对照与接力路径均丢失验收码，未列入上表。)*
+
+## 关键消融结论
+
+- **C++ 直出 + 只读 `mmap` + `flm_state` 复用**（`--max-gpu-tail 0`，`UD-Q4_K_XL`）：7,383 token 状态交接总开销（导出 + 转换 + 导入）由 `0.67 s` 降至 `0.11 s`（6.0×），14,421 token 由 `1.06 s` 降至 `0.18 s`（6.0×），同时省去中间 `state.bin` 与 Vulkan 侧 `std::string` 全量零初始化缓冲。
+- **512-token NPU 分块对齐**（`--max-gpu-tail 256`）：NPU 预填会向上对齐到 512 并运行 `lm_head`；把 ≤ 256 的尾部余数交由 Vulkan 批量计算后，4,107 token（余 10）首字由 `2.86 s` 降至 `2.57 s`，14,421 token（余 84）由 `10.65 s` 降至 `10.42 s`；同时对余数 480（7,649 token）保持 NPU 处理（`4.99 s`），避免盲目设为 `512` 引起的 `+303 ms` 反劣化。
+- **KV 类型实测（`f16` vs `bf16`）**：`bf16` KV 可正确接力且首 token 一致，但 Zen 5 AVX-512F/F16C 转换已达内存带宽极限（导出耗时 `0.080 s` vs `0.081 s` 无显著差异），且 RADV 驱动报告 `bf16: 0` 使 `bf16` 出字略慢约 0.5%–2%（`UD-IQ2_XXS` 7K：`38.95` vs `39.74 tok/s`），因此默认保持 `f16`。

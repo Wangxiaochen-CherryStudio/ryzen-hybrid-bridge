@@ -1,18 +1,33 @@
 #include "llama.h"
 #include "ggml-backend.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <chrono>
-#include <iomanip>
 #include <cstdio>
-#include <fstream>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
-#include <sstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
 using Clock = std::chrono::steady_clock;
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
 using Context = std::unique_ptr<llama_context, decltype(&llama_free)>;
@@ -20,10 +35,104 @@ using Context = std::unique_ptr<llama_context, decltype(&llama_free)>;
 static double seconds(Clock::time_point begin) {
     return std::chrono::duration<double>(Clock::now() - begin).count();
 }
-static void require(bool ok, const char * error) {
+
+static void require(bool ok, const char* error) {
     if (!ok) throw std::runtime_error(error);
 }
-static Model load_model(const char * path, ggml_backend_dev_t * devices) {
+
+#ifdef _WIN32
+static std::string wide_to_utf8(const wchar_t* wstr) {
+    if (!wstr || !*wstr) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    require(needed > 1, "UTF-8 argument conversion failed");
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    require(WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed, nullptr, nullptr) == needed,
+            "UTF-8 argument conversion failed");
+    return out;
+}
+#endif
+
+class MappedFile {
+public:
+    explicit MappedFile(const std::filesystem::path& path) {
+#ifdef _WIN32
+        file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(file_ != INVALID_HANDLE_VALUE, "missing converted state");
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(file_, &li) || li.QuadPart <= 0) {
+            close();
+            throw std::runtime_error("missing converted state");
+        }
+        size_ = static_cast<size_t>(li.QuadPart);
+        mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!mapping_) {
+            close();
+            throw std::runtime_error("could not map converted state");
+        }
+        data_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
+        if (!data_) {
+            close();
+            throw std::runtime_error("could not map converted state");
+        }
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        require(fd >= 0, "missing converted state");
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+            ::close(fd);
+            throw std::runtime_error("missing converted state");
+        }
+        size_ = static_cast<size_t>(st.st_size);
+        void* mapped = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        require(mapped != MAP_FAILED, "could not map converted state");
+        data_ = static_cast<const uint8_t*>(mapped);
+#endif
+    }
+
+    ~MappedFile() {
+        close();
+    }
+
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+
+    void close() {
+#ifdef _WIN32
+        if (data_) {
+            UnmapViewOfFile(data_);
+            data_ = nullptr;
+        }
+        if (mapping_) {
+            CloseHandle(mapping_);
+            mapping_ = nullptr;
+        }
+        if (file_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(file_);
+            file_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (data_) {
+            ::munmap(const_cast<uint8_t*>(data_), size_);
+            data_ = nullptr;
+        }
+#endif
+    }
+
+private:
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+#ifdef _WIN32
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+    HANDLE mapping_ = nullptr;
+#endif
+};
+
+static Model load_model(const char* path, ggml_backend_dev_t* devices) {
     auto params = llama_model_default_params();
     params.devices = devices;
     params.n_gpu_layers = 999;
@@ -31,7 +140,8 @@ static Model load_model(const char * path, ggml_backend_dev_t * devices) {
     require(bool(model), "model load failed");
     return model;
 }
-static Context make_context(llama_model * model, int batch, int ubatch) {
+
+static Context make_context(llama_model* model, int batch, int ubatch, ggml_type kv_type) {
     auto params = llama_context_default_params();
     params.n_ctx = 32768;
     params.n_batch = batch;
@@ -39,64 +149,65 @@ static Context make_context(llama_model * model, int batch, int ubatch) {
     params.n_seq_max = 1;
     params.n_threads = params.n_threads_batch = 8;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    params.type_k = params.type_v = GGML_TYPE_F16;
+    params.type_k = params.type_v = kv_type;
     Context context(llama_init_from_model(model, params), llama_free);
     require(bool(context), "context initialization failed");
     return context;
 }
-static std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::filesystem::path& path) {
+
+static std::vector<llama_token> tokenize(const llama_vocab* vocab, const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     require(bool(input), "cannot read prompt");
     std::string body((std::istreambuf_iterator<char>(input)), {});
     std::string prompt = "<|im_start|>user\n" + body + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
     std::vector<llama_token> tokens(prompt.size() + 4);
-    auto n = llama_tokenize(vocab, prompt.data(), prompt.size(), tokens.data(), tokens.size(), true, true);
+    auto n = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()),
+                            tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
     require(n > 2 && n < 32768, "invalid token count");
-    tokens.resize(n);
+    tokens.resize(static_cast<size_t>(n));
     return tokens;
 }
-static void evaluate(llama_context * context, llama_token * tokens, int n, int limit) {
+
+static void evaluate(llama_context* context, llama_token* tokens, int n, int limit) {
     for (int start = 0; start < n; start += limit) {
         auto part = llama_batch_get_one(tokens + start, std::min(limit, n - start));
         require(llama_decode(context, part) == 0, "llama_decode failed");
     }
     llama_synchronize(context);
 }
+
 static void export_reference(llama_context* gpu, std::vector<llama_token>& tokens, int batch, const std::string& file) {
-    evaluate(gpu, tokens.data(), int(tokens.size()) - 1, batch);
+    evaluate(gpu, tokens.data(), static_cast<int>(tokens.size()) - 1, batch);
     std::vector<uint8_t> state(llama_state_seq_get_size(gpu, 0));
     require(llama_state_seq_get_data(gpu, state.data(), state.size(), 0) == state.size(), "GPU export failed");
     std::ofstream output(std::filesystem::u8path(file), std::ios::binary);
-    output.write(reinterpret_cast<const char*>(state.data()), state.size());
+    output.write(reinterpret_cast<const char*>(state.data()), static_cast<std::streamsize>(state.size()));
     require(bool(output), "GPU state write failed");
 }
-static std::string read_state(const std::string& file) {
-    std::ifstream input(std::filesystem::u8path(file), std::ios::binary | std::ios::ate);
-    require(bool(input) && input.tellg() > 0, "missing converted state");
-    std::string state(size_t(input.tellg()), '\0');
-    input.seekg(0);
-    input.read(state.data(), state.size());
-    require(bool(input), "could not read converted state");
-    return state;
-}
+
 static void generate(llama_context* gpu, const llama_vocab* vocab, std::vector<llama_token>& tokens,
-                     int batch, int max_output, const std::string& state_file) {
+                     int batch, int max_output, const std::string& state_file, size_t npu_tokens) {
     const bool bridged = !state_file.empty();
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(llama_sampler_init_greedy(), llama_sampler_free);
     const auto start = Clock::now();
     llama_memory_clear(llama_get_memory(gpu), true);
     double import_s = 0;
+    size_t gpu_prefill = tokens.size();
     if (bridged) {
-        auto data = read_state(state_file);
-        require(llama_state_seq_set_data(gpu, reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0) ==
-                data.size(), "Vulkan rejected converted state");
+        require(npu_tokens > 0 && npu_tokens < tokens.size(), "invalid NPU prefix length");
+        {
+            MappedFile mapped(std::filesystem::u8path(state_file));
+            require(llama_state_seq_set_data(gpu, mapped.data(), mapped.size(), 0) == mapped.size(),
+                    "Vulkan rejected converted state");
+        }
         llama_synchronize(gpu);
-        require(llama_memory_seq_pos_max(llama_get_memory(gpu), 0) == static_cast<int>(tokens.size()) - 2,
+        require(llama_memory_seq_pos_max(llama_get_memory(gpu), 0) == static_cast<int>(npu_tokens) - 1,
                 "Vulkan did not restore exact prefix length");
         import_s = seconds(start);
-        evaluate(gpu, &tokens.back(), 1, 1);
+        gpu_prefill = tokens.size() - npu_tokens;
+        evaluate(gpu, tokens.data() + npu_tokens, static_cast<int>(gpu_prefill), batch);
     } else {
-        evaluate(gpu, tokens.data(), int(tokens.size()), batch);
+        evaluate(gpu, tokens.data(), static_cast<int>(tokens.size()), batch);
     }
 
     double first = 0, last = 0;
@@ -115,7 +226,7 @@ static void generate(llama_context* gpu, const llama_vocab* vocab, std::vector<l
         }
         char piece[512];
         int n = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false);
-        if (n > 0) output.append(piece, n);
+        if (n > 0) output.append(piece, static_cast<size_t>(n));
         ++count;
         if (i + 1 < max_output) evaluate(gpu, &next, 1, 1);
     }
@@ -124,29 +235,36 @@ static void generate(llama_context* gpu, const llama_vocab* vocab, std::vector<l
     for (char& c : output) if (c == '\n' || c == '\r') c = ' ';
     printf("ANSWER %s\nRESULT {\"mode\":\"%s\",\"input\":%zu,\"gpu_prefill_tokens\":%zu,\"generated\":%d,"
            "\"prefix_import_s\":%.6f,\"decode_tps\":%.6f,\"first_id\":%d}\n",
-           output.c_str(), bridged ? "split" : "gpu", tokens.size(), bridged ? size_t(1) : tokens.size(),
+           output.c_str(), bridged ? "split" : "gpu", tokens.size(), gpu_prefill,
            count, import_s, tps, first_id);
     fflush(stdout);
 }
-int main(int argc, char** argv) {
-    if (argc != 6) {
-        std::fprintf(stderr, "Usage: vulkan-worker CPU_BACKEND VULKAN_BACKEND GGUF BATCH UBATCH\n");
+
+static int run_worker(const std::vector<std::string>& args) {
+    if (args.size() != 6 && args.size() != 7) {
+        std::fprintf(stderr, "Usage: vulkan-worker CPU_BACKEND VULKAN_BACKEND GGUF BATCH UBATCH [f16|bf16]\n");
         return 2;
     }
     try {
-        require(ggml_backend_load(argv[1]) != nullptr, "CPU backend load failed");
-        require(ggml_backend_load(argv[2]) != nullptr, "Vulkan backend load failed");
+        ggml_type kv_type = GGML_TYPE_F16;
+        if (args.size() == 7) {
+            if (args[6] == "bf16") kv_type = GGML_TYPE_BF16;
+            else if (args[6] != "f16") throw std::runtime_error("unsupported KV cache type");
+        }
+        require(ggml_backend_load(args[1].c_str()) != nullptr, "CPU backend load failed");
+        require(ggml_backend_load(args[2].c_str()) != nullptr, "Vulkan backend load failed");
         auto gpu_dev = ggml_backend_dev_by_name("Vulkan0");
         require(gpu_dev != nullptr, "Vulkan device missing");
         llama_backend_init();
         ggml_backend_dev_t gpu_list[] = {gpu_dev, nullptr};
-        auto model = load_model(argv[3], gpu_list);
-        const int batch = std::stoi(argv[4]);
-        auto gpu = make_context(model.get(), batch, std::stoi(argv[5]));
+        auto model = load_model(args[3].c_str(), gpu_list);
+        const int batch = std::stoi(args[4]);
+        auto gpu = make_context(model.get(), batch, std::stoi(args[5]), kv_type);
         auto vocab = llama_model_get_vocab(model.get());
         struct PreparedPrompt {
             std::filesystem::path request;
             std::vector<llama_token> tokens;
+            size_t npu_tokens = 0;
         };
         std::optional<PreparedPrompt> prepared;
         std::cout << "READY" << std::endl;
@@ -158,24 +276,47 @@ int main(int argc, char** argv) {
             require(bool(request >> std::quoted(prompt) >> std::quoted(state)), "invalid request arguments");
             const auto state_path = std::filesystem::u8path(state);
             std::vector<llama_token> tokens;
+            size_t npu_tokens = 0;
             if (mode == "split") {
-                require(prepared && prepared->request == state_path.parent_path(),
+                require(prepared && prepared->request == state_path.parent_path() && prepared->npu_tokens > 0,
                         "split request has no matching prepared tokens");
+                tokens = std::move(prepared->tokens);
+                npu_tokens = prepared->npu_tokens;
+                prepared.reset();
+            } else if (mode == "gpu" && prompt == "-" && prepared && !prepared->tokens.empty()) {
                 tokens = std::move(prepared->tokens);
                 prepared.reset();
             } else {
                 tokens = tokenize(vocab, std::filesystem::u8path(prompt));
             }
             if (mode == "tokens") {
+                size_t max_gpu_tail = 0;
+                size_t min_bridge_tokens = 0;
+                if (request >> max_gpu_tail) {
+                    if (!(request >> min_bridge_tokens)) min_bridge_tokens = 0;
+                }
+                if (min_bridge_tokens > 0 && tokens.size() < min_bridge_tokens) {
+                    prepared = PreparedPrompt{state_path.parent_path(), std::move(tokens), 0};
+                    printf("TOKENS %zu 0\n", prepared->tokens.size());
+                    fflush(stdout);
+                    continue;
+                }
+                npu_tokens = tokens.size() - 1;
+                if (max_gpu_tail > 0 && npu_tokens >= 512) {
+                    const size_t rem = npu_tokens % 512;
+                    if (rem > 0 && rem <= max_gpu_tail) npu_tokens -= rem;
+                }
+                require(npu_tokens >= 1 && npu_tokens < tokens.size(), "invalid NPU prefix length");
                 auto part = state_path;
                 part += ".part";
                 std::ofstream output(part, std::ios::binary);
-                output.write(reinterpret_cast<const char*>(tokens.data()), (tokens.size() - 1) * sizeof(llama_token));
+                output.write(reinterpret_cast<const char*>(tokens.data()),
+                             static_cast<std::streamsize>(npu_tokens * sizeof(llama_token)));
                 output.close();
                 require(bool(output), "could not write token IDs");
                 std::filesystem::rename(part, state_path);
-                prepared = PreparedPrompt{state_path.parent_path(), std::move(tokens)};
-                printf("TOKENS %zu\n", prepared->tokens.size());
+                prepared = PreparedPrompt{state_path.parent_path(), std::move(tokens), npu_tokens};
+                printf("TOKENS %zu %zu\n", prepared->tokens.size(), npu_tokens);
                 fflush(stdout);
                 continue;
             }
@@ -186,9 +327,9 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             } else if (mode == "gpu" || mode == "split") {
                 int output = 96;
-                require(bool(request >> output) && output > 0 && tokens.size() + output <= 32768,
+                require(bool(request >> output) && output > 0 && tokens.size() + static_cast<size_t>(output) <= 32768,
                         "prompt and output exceed the available context");
-                generate(gpu.get(), vocab, tokens, batch, output, mode == "split" ? state : "");
+                generate(gpu.get(), vocab, tokens, batch, output, mode == "split" ? state : "", npu_tokens);
             } else {
                 throw std::runtime_error("unrecognized worker command");
             }
@@ -197,4 +338,21 @@ int main(int argc, char** argv) {
         fprintf(stderr, "BRIDGE_GPU_ERROR %s\n", error.what());
         return 1;
     }
+    return 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::string> args;
+    args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) args.push_back(wide_to_utf8(argv[i]));
+    return run_worker(args);
+}
+#else
+int main(int argc, char** argv) {
+    std::vector<std::string> args;
+    args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+    return run_worker(args);
+}
+#endif
