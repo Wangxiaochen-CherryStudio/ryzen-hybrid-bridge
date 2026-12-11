@@ -19,21 +19,37 @@ def revision(checkout):
 
 
 def check(checkout, allow_mismatch=False, overridable=True):
-    """Fail unless `checkout` is the FastFlowLM revision the bridge is built for.
+    """Hold `checkout` to the FastFlowLM revision the bridge is built for.
 
     This is not version-skew hygiene. src/flm_worker.cpp reinterprets the
     engine's live snapshot through hybrid_engine_state, tools/embed_flm.py
     rewrites FastFlowLM's source by exact string match, and the Q4NX converter
     reaches into private dev-kit internals. A different revision does not
     announce itself; it produces a build that runs and a state that is wrong.
+
+    The wrong revision is therefore fatal, but an unknown one is not: an
+    unpacked release archive has no .git, and that is how FastFlowLM usually
+    arrives on a test machine. Those builds warn and proceed.
     """
     found = revision(Path(checkout))
     if found == REVISION:
         return
-    seen = f"is at {found[:12]}" if found else "is not a readable git checkout"
-    message = (f"{checkout} {seen}, but the bridge is pinned to FastFlowLM "
-               f"{RELEASE} at {REVISION[:12]}. The snapshot layout, the source "
-               f"patch and the Q4NX converter are all tied to that revision.")
+    pin = (f"the bridge is pinned to FastFlowLM {RELEASE} at {REVISION[:12]}. "
+           f"The snapshot layout, the source patch and the Q4NX converter are "
+           f"all tied to that revision.")
+    if found is None:
+        # Unpacking the release archive is the normal way to get FastFlowLM onto
+        # a test machine, and it leaves no .git to read. There is no revision to
+        # disagree with, so refusing here would block the documented build for
+        # everyone who did not clone. Say what went unchecked and continue.
+        print(f"WARNING: {checkout} is not a readable git checkout -- no .git, or "
+              f"git is unavailable -- so its revision cannot be verified, and "
+              f"{pin} Confirm it is the {RELEASE} source before trusting a run.",
+              file=sys.stderr, flush=True)
+        return
+    # A checkout that does have a revision, and it is the wrong one, is a
+    # mistake we can name precisely. That one still stops the build.
+    message = f"{checkout} is at {found[:12]}, but {pin}"
     if not allow_mismatch:
         raise SystemExit(f"{message} Pass {FLAG} to proceed anyway." if overridable else message)
     print(f"WARNING: {message}", file=sys.stderr, flush=True)
