@@ -140,6 +140,19 @@ def convert(npu_path, tokens_path, target, *, require_durations=False):
     return n, time_a, time_b
 
 
+def write_array(out, array):
+    """Append `array` to `out` in C order.
+
+    ndarray.tofile() falls back to one fwrite per element when the array is
+    not C-contiguous. Both recurrent payloads end up that way: the gather on
+    CHANNEL_ORDER or VALUE_ORDER does copy, but the transpose that follows it
+    only relabels the strides, so what reaches tofile() is laid out the wrong
+    way round. Materialising the copy first turns ~12.6M single-element writes
+    into one memcpy and one write.
+    """
+    out.write(np.ascontiguousarray(array))
+
+
 def write_checkpoint(data, layout, n, tokens_path, target):
     # Read one tensor at a time. NumPy views own a bytes slice, so a conversion
     # error can retain the view in a traceback without locking the snapshot.
@@ -166,11 +179,11 @@ def write_checkpoint(data, layout, n, tokens_path, target):
         for layer in RECURRENT:
             out.write(struct.pack("<iQ", 0, KERNEL * CHANNELS * 4))
             c = bf16_to_f32(words(layer, 0)[:KERNEL * CHANNELS]).reshape(KERNEL, CHANNELS)
-            c[:, CHANNEL_ORDER].T.tofile(out)
+            write_array(out, c[:, CHANNEL_ORDER].T)
         for layer in RECURRENT:
             out.write(struct.pack("<iQ", 0, VALUE_HEADS * HEAD_DIM**2 * 4))
             s = words(layer, 0)[KERNEL * CHANNELS:].view("<f4").reshape(VALUE_HEADS, HEAD_DIM, HEAD_DIM)
-            s[VALUE_ORDER].transpose(0, 2, 1).tofile(out)
+            write_array(out, s[VALUE_ORDER].transpose(0, 2, 1))
 
 
 if __name__ == "__main__":
