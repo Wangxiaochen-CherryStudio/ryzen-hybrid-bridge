@@ -34,8 +34,8 @@ def mapped_file(path):
 
 def bf16_to_f16(data):
     values = bf16_to_f32(data)
-    if np.isnan(values).any():
-        raise ValueError("FastFlowLM attention cache contains NaN")
+    if not np.isfinite(values).all():
+        raise ValueError("FastFlowLM attention cache contains NaN or Inf")
     np.clip(values, -F16_MAX, F16_MAX, out=values)
     return values.astype("<f2")
 
@@ -179,10 +179,14 @@ def write_checkpoint(data, layout, n, tokens_path, target):
         for layer in RECURRENT:
             out.write(struct.pack("<iQ", 0, KERNEL * CHANNELS * 4))
             c = bf16_to_f32(words(layer, 0)[:KERNEL * CHANNELS]).reshape(KERNEL, CHANNELS)
+            if not np.isfinite(c).all():
+                raise ValueError("FastFlowLM conv state contains NaN or Inf")
             write_array(out, c[:, CHANNEL_ORDER].T)
         for layer in RECURRENT:
             out.write(struct.pack("<iQ", 0, VALUE_HEADS * HEAD_DIM**2 * 4))
             s = words(layer, 0)[KERNEL * CHANNELS:].view("<f4").reshape(VALUE_HEADS, HEAD_DIM, HEAD_DIM)
+            if not np.isfinite(s).all():
+                raise ValueError("FastFlowLM GDN state contains NaN or Inf")
             write_array(out, s[VALUE_ORDER].transpose(0, 2, 1))
 
 
