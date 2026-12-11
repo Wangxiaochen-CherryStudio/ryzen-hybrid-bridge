@@ -139,6 +139,13 @@ def handoff(args, vulkan, flm, channel, prompt):
     return result
 
 
+def jsonable(value):
+    """Paths and the like become strings; numbers stay numbers."""
+    if isinstance(value, list):
+        return [jsonable(item) for item in value]
+    return value if isinstance(value, (bool, int, float, str, type(None))) else str(value)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("flm", "npu-model", "vulkan-worker", "cpu-backend",
@@ -171,6 +178,15 @@ def main():
             prefix="ryzen-bridge-", dir=args.work_root)))
         flm_log = cleanup.enter_context((args.log_dir / "fastflowlm.log").open("wb"))
         vk_log = cleanup.enter_context((args.log_dir / "vulkan.log").open("wb"))
+        # The two logs above stay binary: they carry a child process's raw
+        # output, whatever encoding it chose. This one is ours, so it is text.
+        # The comparison is the point of the run, and leaving it only on stdout
+        # means a run is not reproducible from its own log directory.
+        results_log = cleanup.enter_context(
+            (args.log_dir / "results.jsonl").open("w", encoding="utf-8", newline="\n"))
+        results_log.write(json.dumps({"arguments": {name: jsonable(value) for name, value
+                                                    in sorted(vars(args).items())}},
+                                     ensure_ascii=False) + "\n")
         flm_env = {**env, "FLM_BRIDGE_DIRECTORY": str(channel)}
         if args.flm_worker:
             flm_env["LD_PRELOAD"] = str(args.flm_worker)
@@ -198,7 +214,10 @@ def main():
                           else vulkan.generate(mode, prompt, args.max_tokens))
                 result["expected_hits"] = sum(marker in result["answer"] for marker in args.expect)
                 results[mode] = result
-            print(json.dumps({"prompt": prompt.name, **results}, ensure_ascii=False), flush=True)
+            line = json.dumps({"prompt": prompt.name, **results}, ensure_ascii=False)
+            print(line, flush=True)
+            results_log.write(line + "\n")
+            results_log.flush()
             # The pure-Vulkan run is the control. Timings from a control that
             # could not answer the prompt say nothing about the handoff, so
             # hold both runs to the same bar rather than only the bridged one.
