@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+build/
+runs/
+*.py[cod]
+*.gguf
+*.q4nx
+*.xclbin
+*.log
+*.bin
+.env
+.env.*
