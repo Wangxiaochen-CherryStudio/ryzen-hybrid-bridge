@@ -1,7 +1,10 @@
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -231,6 +234,61 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(recovered["npu_prefill_tokens"], 512)
             self.assertFalse(requests[1].exists())
 
+    def test_prefix_cache_gpu_delta_and_npu_incremental_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            channel = Path(directory)
+            prompt = channel / "prompt.txt"
+            process = SimpleNamespace(poll=lambda: None)
+            options = SimpleNamespace(
+                timeout=1, max_tokens=10, transfer="direct",
+                max_gpu_tail=256, min_bridge_tokens=0,
+                prefix_cache=True, max_gpu_delta=512,
+            )
+
+            bypass_calls = []
+
+            def request_gpu_delta(action, _prompt, tokens_file, _prefix, *extra):
+                self.assertEqual(extra, (256, 0, 512))
+                return "7390 0", "", None
+
+            worker_a = SimpleNamespace(
+                request=request_gpu_delta,
+                generate=lambda mode, p, _m, **kw: bypass_calls.append((mode, p, kw)) or {
+                    "mode": mode, "gpu_cached_tokens": 7168, "gpu_prefill_tokens": 222,
+                },
+            )
+            res_a = run.handoff(options, worker_a, process, channel, prompt)
+            self.assertTrue(res_a["bypassed"])
+            self.assertEqual(res_a["npu_cached_tokens"], 0)
+            self.assertEqual(bypass_calls[0][0], "gpu")
+            self.assertTrue(bypass_calls[0][2]["use_cache"])
+
+            gen_calls = []
+
+            def request_npu_delta(action, _prompt, tokens_file, _prefix, *extra):
+                self.assertEqual(extra, (256, 0, 512))
+                req = tokens_file.parent
+                (req / "vulkan.bin").write_bytes(b"inc-ckpt")
+                (req / "meta.json").write_text(json.dumps({
+                    "npu_prefill_tokens": 11264,
+                    "npu_cached_tokens": 7168,
+                    "prefill_s": 2.4,
+                    "snapshot_s": 0.09,
+                    "checkpoint_bytes": 8,
+                }), encoding="utf-8")
+                return "11500 11264", "", None
+
+            worker_b = SimpleNamespace(
+                request=request_npu_delta,
+                generate=lambda mode, p, _m, state, _s, **kw: gen_calls.append((mode, kw)) or {
+                    "mode": mode, "state": str(state),
+                },
+            )
+            res_b = run.handoff(options, worker_b, process, channel, prompt)
+            self.assertEqual(res_b["npu_prefill_tokens"], 11264)
+            self.assertEqual(res_b["npu_cached_tokens"], 7168)
+            self.assertTrue(gen_calls[0][1]["use_cache"])
+
     def test_embed_preserves_utf8_and_writes_lf(self):
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory)
@@ -252,6 +310,69 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn("// 预填 — UTF-8", source.read_text(encoding="utf-8"))
             for path in (source, source.with_name("ryzen_bridge_worker.inc")):
                 self.assertNotIn(b"\r\n", path.read_bytes())
+
+
+class CppCacheTests(unittest.TestCase):
+    def test_native_cpp_prefix_cache_and_flm_worker(self):
+        root = Path(__file__).resolve().parents[1]
+        src = root / "tests/test_prefix_cache_cpp.cpp"
+        mock_inc = root / "tests/mock_flm"
+        src_inc = root / "src"
+
+        with tempfile.TemporaryDirectory() as directory:
+            build_dir = Path(directory)
+            binary = build_dir / ("test_prefix_cache_cpp.exe" if os.name == "nt" else "test_prefix_cache_cpp")
+
+            if os.name == "nt":
+                cl_on_path = shutil.which("cl")
+                gnu_cc = shutil.which("clang++") or shutil.which("g++")
+                if cl_on_path:
+                    subprocess.run([
+                        cl_on_path, "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4",
+                        "/D_CRT_SECURE_NO_WARNINGS",
+                        f"/I{mock_inc}", f"/I{src_inc}", str(src), f"/Fe:{binary}",
+                    ], cwd=build_dir, check=True)
+                elif gnu_cc:
+                    subprocess.run([
+                        gnu_cc, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                        "-I", str(mock_inc), "-I", str(src_inc), str(src), "-o", str(binary),
+                    ], check=True)
+                else:
+                    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
+                        "Microsoft Visual Studio/Installer/vswhere.exe"
+                    )
+                    vs_path = ""
+                    if vswhere.is_file():
+                        vs_path = subprocess.check_output([
+                            str(vswhere), "-latest", "-products", "*",
+                            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                            "-property", "installationPath",
+                        ], text=True).strip()
+                    vsdevcmd = Path(vs_path) / "Common7/Tools/VsDevCmd.bat" if vs_path else None
+                    if vsdevcmd and vsdevcmd.is_file():
+                        cmd = (
+                            f'call "{vsdevcmd}" -arch=amd64 -host_arch=amd64 >nul && '
+                            f'cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /D_CRT_SECURE_NO_WARNINGS '
+                            f'/I"{mock_inc}" /I"{src_inc}" "{src}" /Fe:"{binary}"'
+                        )
+                        subprocess.run(["cmd", "/c", cmd], cwd=build_dir, check=True)
+                    elif os.environ.get("GITHUB_ACTIONS") == "true":
+                        self.fail("No C++20 compiler available on Windows CI runner")
+                    else:
+                        self.skipTest("No C++20 compiler found")
+            else:
+                compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+                if not compiler:
+                    if os.environ.get("GITHUB_ACTIONS") == "true":
+                        self.fail("No C++20 compiler available on CI runner")
+                    self.skipTest("No C++20 compiler found")
+                subprocess.run([
+                    compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    "-I", str(mock_inc), "-I", str(src_inc), str(src), "-o", str(binary),
+                ], check=True)
+
+            result = subprocess.run([str(binary)], capture_output=True, text=True, check=True)
+            self.assertIn("ALL_CPP_CACHE_TESTS_PASSED", result.stdout)
 
 
 if __name__ == "__main__":
