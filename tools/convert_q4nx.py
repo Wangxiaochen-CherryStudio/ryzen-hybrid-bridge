@@ -5,6 +5,8 @@ from pathlib import Path
 import shutil
 import sys
 
+import flm_source
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -13,7 +15,9 @@ def main():
     parser.add_argument("--flm-source", type=Path, required=True)
     parser.add_argument("--template", type=Path, required=True,
                         help="Existing Qwen3.5-4B-NPU2 model package with tokenizer and vision assets.")
+    flm_source.add_argument(parser)
     args = parser.parse_args()
+    flm_source.check(args.flm_source, args.allow_flm_revision_mismatch)
     source = args.source.resolve(strict=True)
     target = args.target.resolve()
     template = args.template.resolve(strict=True)
