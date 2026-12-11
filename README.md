@@ -41,6 +41,15 @@ python3 tools/run.py \
 
 每次桥接使用独立的请求目录。成功后立即清理，异常时在 FastFlowLM 停止后清理。`--work-root` 可指定有足够空间的暂存目录，例如 Linux 的 tmpfs。专用 FastFlowLM 进程在模型加载线程上处理桥接请求，加载完成的标记由桥接程序写入。更新协议后需重新构建 FastFlowLM 桥接模块和 Vulkan worker。
 
+## 测试
+
+状态转换层的回归测试不需要 NPU、GPU 或模型权重，合成快照后走真实的 `convert()`，再用项目自带的 `gpu_reference()` 回读并逆转所有重排。
+
+~~~bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+~~~
+
 - [890M 复测数据](docs/benchmark.md)
 - [Windows 移植与验证](docs/windows.md)
 - [Cherry Studio 接入说明](docs/cherry-studio.md)
