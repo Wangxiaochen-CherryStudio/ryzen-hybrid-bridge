@@ -325,37 +325,45 @@ class CppCacheTests(unittest.TestCase):
 
             if os.name == "nt":
                 cl_on_path = shutil.which("cl")
-                gnu_cc = shutil.which("clang++") or shutil.which("g++")
+                vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
+                    "Microsoft Visual Studio/Installer/vswhere.exe"
+                )
+                vs_path = ""
+                if not cl_on_path and vswhere.is_file():
+                    vs_path = subprocess.check_output([
+                        str(vswhere), "-latest", "-products", "*",
+                        "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                        "-property", "installationPath",
+                    ], text=True).strip()
+                vsdevcmd = Path(vs_path) / "Common7/Tools/VsDevCmd.bat" if vs_path else None
+
                 if cl_on_path:
                     subprocess.run([
                         cl_on_path, "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4",
                         "/D_CRT_SECURE_NO_WARNINGS",
                         f"/I{mock_inc}", f"/I{src_inc}", str(src), f"/Fe:{binary}",
                     ], cwd=build_dir, check=True)
-                elif gnu_cc:
-                    subprocess.run([
-                        gnu_cc, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
-                        "-I", str(mock_inc), "-I", str(src_inc), str(src), "-o", str(binary),
-                    ], check=True)
-                else:
-                    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
-                        "Microsoft Visual Studio/Installer/vswhere.exe"
+                elif vsdevcmd and vsdevcmd.is_file():
+                    cmd = (
+                        f'call "{vsdevcmd}" -arch=amd64 -host_arch=amd64 >nul && '
+                        f'cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /D_CRT_SECURE_NO_WARNINGS '
+                        f'/I"{mock_inc}" /I"{src_inc}" "{src}" /Fe:"{binary}"'
                     )
-                    vs_path = ""
-                    if vswhere.is_file():
-                        vs_path = subprocess.check_output([
-                            str(vswhere), "-latest", "-products", "*",
-                            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                            "-property", "installationPath",
-                        ], text=True).strip()
-                    vsdevcmd = Path(vs_path) / "Common7/Tools/VsDevCmd.bat" if vs_path else None
-                    if vsdevcmd and vsdevcmd.is_file():
-                        cmd = (
-                            f'call "{vsdevcmd}" -arch=amd64 -host_arch=amd64 >nul && '
-                            f'cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /D_CRT_SECURE_NO_WARNINGS '
-                            f'/I"{mock_inc}" /I"{src_inc}" "{src}" /Fe:"{binary}"'
-                        )
-                        subprocess.run(["cmd", "/c", cmd], cwd=build_dir, check=True)
+                    subprocess.run(["cmd", "/c", cmd], cwd=build_dir, check=True)
+                else:
+                    gnu_cc = shutil.which("clang++") or shutil.which("g++")
+                    if gnu_cc:
+                        gnu_flags = [
+                            gnu_cc, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-D_CRT_SECURE_NO_WARNINGS", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                        ]
+                        if "clang" in Path(gnu_cc).name.lower():
+                            gnu_flags.append("-Wno-unused-command-line-argument")
+                        else:
+                            gnu_flags.append("-pthread")
+                        subprocess.run([
+                            *gnu_flags, "-I", str(mock_inc), "-I", str(src_inc), str(src), "-o", str(binary),
+                        ], check=True)
                     elif os.environ.get("GITHUB_ACTIONS") == "true":
                         self.fail("No C++20 compiler available on Windows CI runner")
                     else:
