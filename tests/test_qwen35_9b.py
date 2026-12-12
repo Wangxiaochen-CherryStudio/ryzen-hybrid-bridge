@@ -217,6 +217,29 @@ class ConvertQ4nxTests(unittest.TestCase):
 
 
 class Prepare9bXclbinsTests(unittest.TestCase):
+    def test_force_preserves_source_under_case_alias_of_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            xclbins = Path(directory)
+            dir_9b = xclbins / "Vendor" / "9B"
+            dir_9b.mkdir(parents=True)
+            if not (xclbins / "vendor").is_dir():
+                self.skipTest("requires a case-insensitive filesystem")
+            dir_4b = xclbins / "Qwen3.5-4B-NPU2"
+            dir_4b.mkdir()
+            for folder, names in (
+                (dir_9b, prepare_9b_xclbins.REQUIRED_9B_FILES),
+                (dir_4b, prepare_9b_xclbins.ACC16_4B_FILES),
+            ):
+                for name in names:
+                    (folder / name).write_bytes(b"original")
+
+            with self.assertRaisesRegex(ValueError, "conflicts with source_9b"):
+                prepare_9b_xclbins.prepare_xclbin_folder(
+                    xclbins, source_9b="vendor/9B", output_folder="Vendor", force=True,
+                )
+            for name in prepare_9b_xclbins.REQUIRED_9B_FILES:
+                self.assertEqual((dir_9b / name).read_bytes(), b"original")
+
     def test_prepare_9b_xclbins_links_files_and_falls_back_when_symlink_blocked(self):
         with tempfile.TemporaryDirectory() as directory:
             xclbins = Path(directory) / "xclbins"

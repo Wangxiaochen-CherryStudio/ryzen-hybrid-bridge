@@ -54,12 +54,15 @@ def _paths_overlap(out_dir: Path, protected: Path) -> bool:
         for prot_path in prot_candidates:
             if out_path == prot_path or out_path.is_relative_to(prot_path) or prot_path.is_relative_to(out_path):
                 return True
-    if out_dir.exists() or out_dir.is_symlink():
-        try:
-            if out_dir.exists() and protected.exists() and os.path.samefile(out_dir, protected):
-                return True
-        except OSError:
-            pass
+    # Realpath can preserve the spelling of components on a case-insensitive
+    # filesystem. Compare directory identities along each ancestry as well.
+    for candidate, other in ((out_dir, protected), (protected, out_dir)):
+        for ancestor in (other, *other.parents):
+            try:
+                if candidate.samefile(ancestor):
+                    return True
+            except FileNotFoundError:
+                continue
     return False
 
 
