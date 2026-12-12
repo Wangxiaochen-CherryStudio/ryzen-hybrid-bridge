@@ -339,17 +339,23 @@ class CppCacheTests(unittest.TestCase):
 
                 if cl_on_path:
                     subprocess.run([
-                        cl_on_path, "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4",
+                        cl_on_path, "/nologo", "/std:c++20", "/EHsc", "/O2", "/MD", "/utf-8", "/W4",
                         "/D_CRT_SECURE_NO_WARNINGS",
                         f"/I{mock_inc}", f"/I{src_inc}", str(src), f"/Fe:{binary}",
                     ], cwd=build_dir, check=True)
                 elif vsdevcmd and vsdevcmd.is_file():
-                    cmd = (
-                        f'call "{vsdevcmd}" -arch=amd64 -host_arch=amd64 >nul && '
-                        f'cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /D_CRT_SECURE_NO_WARNINGS '
-                        f'/I"{mock_inc}" /I"{src_inc}" "{src}" /Fe:"{binary}"'
+                    bat_file = build_dir / "build_cpp_test.bat"
+                    bat_file.write_text(
+                        "@echo off\n"
+                        f'call "{vsdevcmd}" -arch=amd64 -host_arch=amd64 >nul\n'
+                        "if errorlevel 1 exit /b %errorlevel%\n"
+                        "cl.exe /nologo /std:c++20 /EHsc /O2 /MD /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS "
+                        f'/I"{mock_inc}" /I"{src_inc}" "{src}" /Fe:"{binary}"\n'
+                        "exit /b %errorlevel%\n",
+                        encoding="utf-8",
+                        newline="\r\n",
                     )
-                    subprocess.run(["cmd", "/c", cmd], cwd=build_dir, check=True)
+                    subprocess.run(["cmd.exe", "/d", "/c", str(bat_file)], cwd=build_dir, check=True)
                 else:
                     gnu_cc = shutil.which("clang++") or shutil.which("g++")
                     if gnu_cc:
