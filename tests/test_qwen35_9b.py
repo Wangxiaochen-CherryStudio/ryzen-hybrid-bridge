@@ -251,6 +251,24 @@ class Prepare9bXclbinsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_9b_xclbins.prepare_xclbin_folder(xclbins, output_folder="Qwen3.5-9B-NPU2")
 
+            with self.assertRaises(ValueError):
+                prepare_9b_xclbins.prepare_xclbin_folder(
+                    xclbins, source_9b="./Qwen3.5-9B-NPU2", output_folder="Qwen3.5-9B-NPU2", force=True,
+                )
+            for name in prepare_9b_xclbins.REQUIRED_9B_FILES:
+                self.assertTrue((dir_9b / name).is_file())
+
+            nested_dir = xclbins / "nested" / "Qwen3.5-9B-NPU2"
+            nested_dir.mkdir(parents=True)
+            for name in prepare_9b_xclbins.REQUIRED_9B_FILES:
+                (nested_dir / name).write_bytes(f"nested:{name}".encode("utf-8"))
+            with self.assertRaises(ValueError):
+                prepare_9b_xclbins.prepare_xclbin_folder(
+                    xclbins, source_9b="nested/Qwen3.5-9B-NPU2", output_folder="nested", force=True,
+                )
+            for name in prepare_9b_xclbins.REQUIRED_9B_FILES:
+                self.assertTrue((nested_dir / name).is_file())
+
             (dir_4b / "mm_acc16.xclbin").unlink()
             with self.assertRaisesRegex(FileNotFoundError, "mm_acc16.xclbin"):
                 prepare_9b_xclbins.prepare_xclbin_folder(xclbins, force=True)

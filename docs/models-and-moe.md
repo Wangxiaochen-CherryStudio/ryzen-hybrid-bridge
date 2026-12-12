@@ -28,11 +28,11 @@ FastFlowLM 官方发行包（实测至 `v1.0.15` 与 `v1.0.16`）中的 `xclbins
 ### 1.3 转换与运行命令
 
 ~~~bash
-# 1. 从本地 Qwen3.5-9B GGUF 转换出与桥接匹配的 NPU Q4NX 包
+# 1. 从本地 Qwen3.5-9B GGUF 转换出与桥接匹配的 NPU Q4NX 包（与步骤 3 使用同一份 GGUF）
 #    tools/convert_q4nx.py 会自动放行 Qwen35_9B、将 Q4_1 提升为 Q4_K，
 #    并在存在独立 output.weight 时跳过重复的 embed_tokens 导出
 python3 tools/convert_q4nx.py \
-  "$GGUF_9B_Q4_K_XL" "$Q4NX_MODEL_9B" \
+  "$GGUF_9B" "$Q4NX_MODEL_9B" \
   --flm-source "$FLM_SOURCE" --template "$FLM_9B_TEMPLATE" --link-template
 
 # 2. 从同版本 FastFlowLM 目录组装 Qwen3.5-9B-Acc16-NPU2 内核目录
@@ -44,7 +44,7 @@ python3 tools/run.py \
   --xclbin-folder Qwen3.5-9B-Acc16-NPU2 \
   --vulkan-worker build/vulkan-worker \
   --cpu-backend "$FABRIC_LIB/libqvac-ggml-cpu-zen4.so" \
-  --vulkan-backend "$FABRIC_LIB/libqvac-ggml-vulkan.so" --gguf "$GGUF_9B_IQ3_XXS" \
+  --vulkan-backend "$FABRIC_LIB/libqvac-ggml-vulkan.so" --gguf "$GGUF_9B" \
   --prompt examples/retrieval-7k.txt --expect R5F79Q --expect K8X41V \
   --log-dir runs/qwen35-9b-acc16
 ~~~

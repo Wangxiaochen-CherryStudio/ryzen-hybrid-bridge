@@ -46,6 +46,23 @@ def place_file(src: Path, dst: Path, *, copy_files: bool) -> str:
     return "copy"
 
 
+def _paths_overlap(out_dir: Path, protected: Path) -> bool:
+    """Return True if out_dir aliases, contains, or is inside protected."""
+    out_candidates = {Path(os.path.abspath(out_dir)), out_dir.resolve(strict=False)}
+    prot_candidates = {Path(os.path.abspath(protected)), protected.resolve(strict=False)}
+    for out_path in out_candidates:
+        for prot_path in prot_candidates:
+            if out_path == prot_path or out_path.is_relative_to(prot_path) or prot_path.is_relative_to(out_path):
+                return True
+    if out_dir.exists() or out_dir.is_symlink():
+        try:
+            if out_dir.exists() and protected.exists() and os.path.samefile(out_dir, protected):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def prepare_xclbin_folder(
     xclbins_dir: Path,
     *,
@@ -58,16 +75,24 @@ def prepare_xclbin_folder(
     """Create <xclbins_dir>/<output_folder> with 9B base + 4B Acc16 prefill assets."""
     if not output_folder or Path(output_folder).name != output_folder or output_folder in (".", ".."):
         raise ValueError(f"output_folder must be a single directory name, got {output_folder!r}")
-    if output_folder in (source_9b, source_4b):
-        raise ValueError(f"output_folder cannot overwrite source folder {output_folder!r}")
 
     root = xclbins_dir.resolve(strict=True)
-    dir_9b = root / source_9b
-    dir_4b = root / source_4b
-    if not dir_9b.is_dir():
-        raise FileNotFoundError(f"Missing 9B xclbin directory: {dir_9b}")
-    if not dir_4b.is_dir():
-        raise FileNotFoundError(f"Missing 4B xclbin directory: {dir_4b}")
+    raw_9b = root / source_9b
+    raw_4b = root / source_4b
+    if not raw_9b.is_dir():
+        raise FileNotFoundError(f"Missing 9B xclbin directory: {raw_9b}")
+    if not raw_4b.is_dir():
+        raise FileNotFoundError(f"Missing 4B xclbin directory: {raw_4b}")
+
+    dir_9b = raw_9b.resolve(strict=True)
+    dir_4b = raw_4b.resolve(strict=True)
+    out_dir = root / output_folder
+    if root.is_relative_to(out_dir.resolve(strict=False)) or root == out_dir:
+        raise ValueError(f"output_folder {output_folder!r} conflicts with xclbins_dir path {root}")
+    for label, protected in (("source_9b", raw_9b), ("source_9b", dir_9b),
+                             ("source_4b", raw_4b), ("source_4b", dir_4b)):
+        if _paths_overlap(out_dir, protected):
+            raise ValueError(f"output_folder {output_folder!r} conflicts with {label} path {protected}")
 
     missing_9b = [name for name in REQUIRED_9B_FILES if not (dir_9b / name).is_file()]
     if missing_9b:
@@ -77,7 +102,6 @@ def prepare_xclbin_folder(
     if missing_4b:
         raise FileNotFoundError(f"Missing Acc16 prefill files in {dir_4b}: {', '.join(missing_4b)}")
 
-    out_dir = root / output_folder
     if out_dir.exists() or out_dir.is_symlink():
         if not force:
             raise FileExistsError(f"Target xclbin folder already exists: {out_dir} (pass --force to replace)")
