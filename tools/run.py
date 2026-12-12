@@ -170,6 +170,8 @@ def handoff(args, vulkan, flm, channel, prompt):
                           snapshot_bytes=meta["checkpoint_bytes"])
             return result
         wait_for_file(flm, snapshot, args.timeout)
+        meta_path = request / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
         translate_start = time.perf_counter()
         tokens, prefill_s, snapshot_s = convert(snapshot, token_ids, translated, require_durations=True)
         translate_s = time.perf_counter() - translate_start
@@ -177,7 +179,7 @@ def handoff(args, vulkan, flm, channel, prompt):
             raise RuntimeError("Expected matching NPU prefix token count")
         result = vulkan.generate("split", "-", args.max_tokens, translated, start, **cache_kw)
         result.update(npu_prefill_tokens=tokens,
-                      npu_cached_tokens=0,
+                      npu_cached_tokens=meta.get("npu_cached_tokens", 0),
                       prefill_s=prefill_s,
                       snapshot_s=snapshot_s,
                       translate_s=translate_s,
@@ -324,16 +326,16 @@ def main():
                 split_results = [handoff(args, vulkan, flm, channel, prompt)
                                  for prompt in args.prompt]
                 vulkan.reset()
-                gpu_results = [vulkan.generate("gpu", prompt, args.max_tokens, use_cache=True)
-                               for prompt in args.prompt]
+                for prompt, split_res in zip(args.prompt, split_results):
+                    gpu_res = vulkan.generate("gpu", prompt, args.max_tokens, use_cache=True)
+                    emit_prompt_results(args, prompt, {"gpu": gpu_res, "split": split_res}, results_log)
             else:
                 gpu_results = [vulkan.generate("gpu", prompt, args.max_tokens, use_cache=True)
                                for prompt in args.prompt]
                 vulkan.reset()
-                split_results = [handoff(args, vulkan, flm, channel, prompt)
-                                 for prompt in args.prompt]
-            for prompt, gpu_res, split_res in zip(args.prompt, gpu_results, split_results):
-                emit_prompt_results(args, prompt, {"gpu": gpu_res, "split": split_res}, results_log)
+                for prompt, gpu_res in zip(args.prompt, gpu_results):
+                    split_res = handoff(args, vulkan, flm, channel, prompt)
+                    emit_prompt_results(args, prompt, {"gpu": gpu_res, "split": split_res}, results_log)
         else:
             for prompt in args.prompt:
                 mode = args.mode

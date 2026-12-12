@@ -289,6 +289,111 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(res_b["npu_cached_tokens"], 7168)
             self.assertTrue(gen_calls[0][1]["use_cache"])
 
+    def test_python_transfer_reads_npu_cached_tokens_and_prefix_both_flushes_incrementally(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            channel = root / "channel"
+            channel.mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("hi", encoding="utf-8")
+            process = SimpleNamespace(poll=lambda: None)
+
+            def py_request(action, _prompt, tokens_file, _prefix, *extra):
+                req = tokens_file.parent
+                (req / "state.bin").write_bytes(b"flm2-state")
+                (req / "meta.json").write_text(json.dumps({
+                    "npu_prefill_tokens": 11264,
+                    "npu_cached_tokens": 7168,
+                    "prefill_s": 2.4,
+                    "snapshot_s": 0.09,
+                }), encoding="utf-8")
+                return "11500 11264", "", None
+
+            worker_py = SimpleNamespace(
+                request=py_request,
+                generate=lambda mode, _p, _m, state, _s, **kw: {"mode": mode, "state": str(state)},
+            )
+            options_py = SimpleNamespace(
+                timeout=1, max_tokens=10, transfer="python",
+                max_gpu_tail=256, min_bridge_tokens=0,
+                prefix_cache=True, max_gpu_delta=512,
+            )
+            with patch.object(run, "convert", return_value=(11264, 2.4, 0.09)):
+                res_py = run.handoff(options_py, worker_py, process, channel, prompt)
+            self.assertEqual(res_py["npu_cached_tokens"], 7168)
+
+            # Verify --prefix-cache --mode both flushes prompt 1 before prompt 2 times out.
+            p1, p2 = root / "p1.txt", root / "p2.txt"
+            p1.write_text("first", encoding="utf-8")
+            p2.write_text("second", encoding="utf-8")
+            log_dir = root / "logs"
+            dummy = root / "dummy"
+            dummy.write_bytes(b"x")
+
+            class FakePopen:
+                stdin = io.StringIO()
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def poll(self):
+                    return None
+
+            class FakeVulkan:
+                def __init__(self, *_a):
+                    self.calls = 0
+
+                def reset(self):
+                    pass
+
+                def generate(self, mode, p, *_a, **_kw):
+                    self.calls += 1
+                    return {"mode": mode, "answer": "OK", "ttft_s": 0.1 * self.calls}
+
+            handoff_calls = []
+
+            def fake_handoff(_args, _vk, _flm, _chan, p):
+                handoff_calls.append(p)
+                if len(handoff_calls) == 2:
+                    raise TimeoutError("simulated second prompt timeout")
+                return {"mode": "split", "answer": "OK", "ttft_s": 0.5}
+
+            fake_args = SimpleNamespace(
+                flm=dummy, npu_model=dummy, vulkan_worker=dummy,
+                cpu_backend=dummy, vulkan_backend=dummy, gguf=dummy,
+                flm_worker=None, prompt=[p1, p2], expect=["OK"],
+                log_dir=log_dir, work_root=root, max_tokens=8, timeout=1,
+                xclbin_folder="Qwen3.5-4B-NPU2", mode="both", transfer="direct",
+                kv_type="f16", max_gpu_tail=256, min_bridge_tokens=0,
+                batch=2048, ubatch=2048, prefix_cache=True, max_gpu_delta=512,
+                cache_order="gpu-first",
+            )
+
+            def fake_bridge(_cmd, ch, **_kw):
+                (ch / "attached").write_text("2", encoding="utf-8")
+                return FakePopen()
+
+            from contextlib import contextmanager
+
+            @contextmanager
+            def cm_wrap(value):
+                yield value
+
+            with patch.object(run, "parse_args", return_value=fake_args), \
+                 patch.object(run, "bridge_child", side_effect=lambda cmd, ch, **kw: cm_wrap(fake_bridge(cmd, ch, **kw))), \
+                 patch.object(run, "child", side_effect=lambda *a, **kw: cm_wrap(FakePopen())), \
+                 patch.object(run, "VulkanWorker", FakeVulkan), \
+                 patch.object(run, "handoff", side_effect=fake_handoff), \
+                 patch("builtins.print"):
+                with self.assertRaises(TimeoutError):
+                    run.main()
+
+            lines = (log_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            first_record = json.loads(lines[1])
+            self.assertEqual(first_record["prompt"], "p1.txt")
+            self.assertEqual(first_record["split"]["ttft_s"], 0.5)
+
     def test_embed_preserves_utf8_and_writes_lf(self):
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory)

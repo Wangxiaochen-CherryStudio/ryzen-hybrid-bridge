@@ -768,6 +768,7 @@ static void process_request(causal_lm* engine, const flm_state_api* api,
         return;
     }
 
+    double flm2_snapshot_s = 0.0;
     {
         std::ofstream output(work / "state.part", std::ios::binary);
         write_value(output, kFlmSnapshotMagic);
@@ -784,18 +785,25 @@ static void process_request(causal_lm* engine, const flm_state_api* api,
         }
         output.flush();
         if (!output) throw std::runtime_error("could not save FastFlowLM state");
+        flm2_snapshot_s = seconds(prefill_finished);
         output.seekp(snapshot_offset);
-        write_value(output, seconds(prefill_finished));
+        write_value(output, flm2_snapshot_s);
         output.close();
         if (!output) throw std::runtime_error("could not save FastFlowLM state");
     }
-    std::filesystem::rename(work / "state.part", work / "state.bin");
     if (use_cache) {
         dst->tokens = tokens;
         dst->stamp = ++npu_cache.clock;
     }
+    char meta_buf[256];
+    std::snprintf(meta_buf, sizeof(meta_buf),
+                  "{\"npu_prefill_tokens\":%zu,\"npu_cached_tokens\":%zu,"
+                  "\"prefill_s\":%.9f,\"snapshot_s\":%.9f}",
+                  tokens.size(), resume_from, prefill_s, flm2_snapshot_s);
+    publish_text(work / "meta.json", meta_buf);
+    std::filesystem::rename(work / "state.part", work / "state.bin");
     std::fprintf(stderr, "BRIDGE exported %zu NPU tokens in %.3fs, snapshot+write %.3fs\n",
-                 tokens.size(), prefill_s, seconds(prefill_finished));
+                 tokens.size(), prefill_s, flm2_snapshot_s);
 }
 
 static std::string format_request_error(const char* detail) {

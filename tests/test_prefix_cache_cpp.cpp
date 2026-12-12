@@ -425,6 +425,16 @@ static void test_flm_worker_npu_prefix_cache_serve() {
     std::string m7 = wait_file_text(tmp / "request-7" / "meta.json");
     CHECK(m7.find("\"npu_cached_tokens\":0") != std::string::npos);
 
+    // Req 8: Legacy flm2 transfer also publishes meta.json with npu_cached_tokens before state.bin.
+    set_env_var("FLM_BRIDGE_FORMAT", "flm2");
+    auto t8 = t7;
+    t8.push_back(800);
+    write_tokens_file(tmp / "request-8", t8);
+    CHECK(!wait_file_text(tmp / "request-8" / "state.bin").empty());
+    std::string m8 = wait_file_text(tmp / "request-8" / "meta.json");
+    CHECK(m8.find("\"npu_prefill_tokens\":9") != std::string::npos);
+    CHECK(m8.find("\"npu_cached_tokens\":8") != std::string::npos);
+
     {
         std::ofstream q(tmp / "quit");
     }
